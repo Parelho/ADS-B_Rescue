@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   MapContainer,
   Marker,
@@ -13,6 +13,7 @@ import {
 import type { Airport, MapLayerVisibility, Plane, Selection } from "../types";
 import { findNearbyAirport } from "../lib/airports";
 import { airportIcon, planeIcon } from "./icons";
+import { getPlaneKey } from "../lib/planes";
 
 export interface FocusRequest {
   lat: number;
@@ -152,19 +153,61 @@ export default function PlaneMap({
             const last = p.routePoints[p.routePoints.length - 1];
             return (
               <Marker
-                key={`plane-${p.icao}`}
+                key={`plane-${getPlaneKey(p)}`}
                 position={last}
                 icon={planeIcon(
                   p.heading,
-                  selectedPlane !== null && selectedPlane.icao !== p.icao,
+                  selectedPlane !== null &&
+                    getPlaneKey(selectedPlane) !== getPlaneKey(p),
                 )}
                 eventHandlers={{ click: () => onSelectPlane(p) }}
               >
-                <Tooltip>{p.icao}</Tooltip>
+                <Tooltip>
+                  {p.callsign ? `${p.icao} — ${p.callsign}` : p.icao}
+                </Tooltip>
               </Marker>
             );
           })}
       </Pane>
+
+      {layerVisibility.allRoutes &&
+        plottable
+          .filter(
+            (p) =>
+              !selectedPlane || getPlaneKey(p) !== getPlaneKey(selectedPlane),
+          )
+          .map((p) => {
+            const dimmed = selectedPlane !== null;
+            return (
+              <Fragment key={`route-${getPlaneKey(p)}`}>
+                {layerVisibility.traveledRoute && (
+                  <Polyline
+                    positions={p.routePoints}
+                    interactive={false}
+                    pathOptions={{
+                      color: "blue",
+                      weight: dimmed ? 2 : 3,
+                      opacity: dimmed ? 0.12 : 0.7,
+                    }}
+                  />
+                )}
+                {layerVisibility.predictedRoute && p.predPoints.length > 0 && (
+                  <Polyline
+                    positions={p.predPoints}
+                    interactive={false}
+                    pathOptions={{
+                      color: "#6b7280",
+                      weight: dimmed ? 1.5 : 2,
+                      opacity: dimmed ? 0.12 : 0.8,
+                      dashArray: "6, 8",
+                    }}
+                  />
+                )}
+              </Fragment>
+            );
+          }
+        )
+      }
 
       {selectedPlane && (
         <>
