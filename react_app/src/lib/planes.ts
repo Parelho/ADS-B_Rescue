@@ -5,6 +5,7 @@ import {
   dateTimeToUnixSeconds,
   dateAfterToUnixSeconds,
 } from "./format";
+import Papa from 'papaparse';
 
 const env = import.meta.env;
 
@@ -31,31 +32,6 @@ async function loadFallbackPlanes(): Promise<RawPlane[]> {
   } catch (err) {
     console.warn(`Unable to read fallback plane data from ${path}:`, err);
     return [];
-  }
-}
-
-/** Port of `get_lista()` in planes.py. */
-export async function fetchRawPlanes(): Promise<RawPlane[]> {
-  const apiUrl: string | undefined = env.VITE_SUPABASE_URL;
-  if (!apiUrl) return loadFallbackPlanes();
-
-  const headers: Record<string, string> = {};
-  if (env.VITE_SUPABASE_API_KEY) headers["apikey"] = env.VITE_SUPABASE_API_KEY;
-  if (env.VITE_SUPABASE_AUTHORIZATION) {
-    headers["Authorization"] = `Bearer ${env.VITE_SUPABASE_AUTHORIZATION}`;
-  }
-
-  try {
-    const res = await fetch(`${apiUrl}/rest/v1/trajectory`, {
-      headers,
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const payload: unknown = await res.json();
-    return Array.isArray(payload) ? (payload as RawPlane[]) : [];
-  } catch (err) {
-    console.warn("Unable to fetch remote plane data, using fallback data:", err);
-    return loadFallbackPlanes();
   }
 }
 
@@ -119,12 +95,57 @@ export function normalizePlanes(
     });
 }
 
+// Add a parameter or check for loading from the local CSV backup
+export async function fetchRawPlanes(useBackup = false): Promise<RawPlane[]> {
+  if (useBackup) {
+    try {
+      const res = await fetch("/trajectory_backup.csv");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const csvText = await res.text();
+      
+      // Parse CSV using papaparse or custom parser since trajectory column is JSON string
+      const parsed = Papa.parse<any>(csvText, { header: true, skipEmptyLines: true });
+      return parsed.data.map((row) => ({
+        icao: row.icao,
+        callsign: row.callsign,
+        trajectory: typeof row.trajectory === "string" ? JSON.parse(row.trajectory) : row.trajectory,
+      }));
+    } catch (err) {
+      console.warn("Unable to load backup CSV plane data:", err);
+      return [];
+    }
+  }
+
+  const apiUrl: string | undefined = env.VITE_SUPABASE_URL;
+  if (!apiUrl) return loadFallbackPlanes();
+
+  const headers: Record<string, string> = {};
+  if (env.VITE_SUPABASE_API_KEY) headers["apikey"] = env.VITE_SUPABASE_API_KEY;
+  if (env.VITE_SUPABASE_AUTHORIZATION) {
+    headers["Authorization"] = `Bearer ${env.VITE_SUPABASE_AUTHORIZATION}`;
+  }
+
+  try {
+    const res = await fetch(`${apiUrl}/rest/v1/trajectory`, {
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const payload: unknown = await res.json();
+    return Array.isArray(payload) ? (payload as RawPlane[]) : [];
+  } catch (err) {
+    console.warn("Unable to fetch remote plane data, using fallback data:", err);
+    return loadFallbackPlanes();
+  }
+}
+
 export async function loadPlanes(
   startDate?: string,
   endDate?: string,
+  useBackup = false,
 ): Promise<Plane[]> {
   return normalizePlanes(
-    await fetchRawPlanes(),
+    await fetchRawPlanes(useBackup),
     startDate,
     endDate,
   );

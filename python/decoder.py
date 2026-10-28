@@ -1,10 +1,12 @@
-
+import argparse
+import csv
 import gc
 import glob
 import json
 import os
+import re
 import time
-from pathlib import Path
+from collections import defaultdict
 
 import numpy as np
 import pandas as pd
@@ -16,10 +18,12 @@ from supabase import create_client, Client
 
 
 # These settings follow the prediction notebook. Predictions are generated at
-# 10-second intervals and extend 3 steps beyond the latest real position.
+# 10-second intervals and extend N_PREDICTED_STEPS beyond the latest real position.
 N_PREDICTED_STEPS = 1
 STEP_SECONDS = 10
 MAX_TRAINING_SAMPLES = 2_000_000
+DEFAULT_BACKUP_INPUT = "adsb_backup.csv"
+DEFAULT_BACKUP_OUTPUT = "trajectory_backup.csv"
 
 
 def fetch_all_rows(table_name):
@@ -44,6 +48,7 @@ def fetch_all_rows(table_name):
         start += page_size
 
     return all_data
+
 
 def fetch_all_table_rows(table_name):
     """Fetch every row from a table, with pagination (without filtering by used)."""
@@ -131,12 +136,12 @@ def _make_training_xy(frame):
 
 
 def train_prediction_model():
-    """Load training data and fit the model once, before entering the main loop."""
+    """Load training data and fit the model once, before processing messages."""
     csv_paths = glob.glob("data/*.csv")
     if not csv_paths:
         raise FileNotFoundError(
             "No training CSV files found. Put notebook-compatible CSVs in a data/ folder "
-            "or set ADSB_TRAINING_DATA_GLOB to a CSV path/pattern."
+            "or set up the training CSVs before enabling trajectory prediction."
         )
 
     print(f"Loading prediction training data from {len(csv_paths)} CSV file(s)...")
@@ -215,8 +220,8 @@ def _number(value):
         return result if np.isfinite(result) else None
     except (TypeError, ValueError):
         return None
-    
-    
+
+
 def normalize_icao(value):
     """Normalize ICAO24 identifiers to uppercase."""
     if value is None:
@@ -227,7 +232,7 @@ def normalize_icao(value):
 
 
 def predict_and_store_trajectories(model, scaler):
-    """Forecast each trajectory's next points and persist them as pred=True rows."""
+    """Forecast each database trajectory and persist its pred=True rows."""
     trajectory_rows = fetch_all_table_rows("trajectory")
     inserted_count = 0
     skipped_count = 0
@@ -276,88 +281,10 @@ def predict_and_store_trajectories(model, scaler):
         )
         predicted_points = [point for point in valid_points if _is_predicted_point(point)]
 
-        if len(real_points) < 2:
-            skipped_count += 1
-            continue
-
-        last = real_points[-1]
-        previous = next(
-            (point for point in reversed(real_points[:-1])
-             if point["timestamp"] < last["timestamp"]),
-            None,
-        )
-        if previous is None:
-            skipped_count += 1
-            continue
-
-        dt = last["timestamp"] - previous["timestamp"]
-        if dt <= 0:
-            skipped_count += 1
-            continue
-
-        expected_timestamps = {
-            last["timestamp"],
-            *(
-                last["timestamp"] + step * STEP_SECONDS
-                for step in range(1, N_PREDICTED_STEPS + 1)
-            ),
-        }
-
-        existing_pred_timestamps = {
-            point["timestamp"] for point in predicted_points
-        }
-
-        # Skip only when the anchor and all forecast points already exist.
-        if expected_timestamps.issubset(existing_pred_timestamps):
-            continue
-
-        cur_lat = last["lat"]
-        cur_lon = last["lon"]
-        v_lat = (last["lat"] - previous["lat"]) / dt
-        v_lon = (last["lon"] - previous["lon"]) / dt
-
-        # Anchor the predicted trajectory to the last real position.
-        predicted_rows = [{
-            "icao": icao,
-            "callsign": callsign,
-            "lat": last["lat"],
-            "lon": last["lon"],
-            "altitude": last.get("altitude"),
-            "timestamp": last["timestamp"],
-            "pred": True,
-        }]
-
-        forecast_valid = True
-
-        for step in range(1, N_PREDICTED_STEPS + 1):
-            features = np.array([[cur_lat, cur_lon, v_lat, v_lon]], dtype=np.float64)
-            delta_lat, delta_lon = model.predict(scaler.transform(features))[0]
-            cur_lat += float(delta_lat)
-            cur_lon += float(delta_lon)
-
-            # Wrap longitude at the antimeridian; reject impossible latitude.
-            cur_lon = ((cur_lon + 180.0) % 360.0) - 180.0
-            if not np.isfinite(cur_lat) or not np.isfinite(cur_lon) or not -90 <= cur_lat <= 90:
-                forecast_valid = False
-                break
-
-            predicted_rows.append({
-                "icao": icao,
-                "callsign": callsign,
-                "lat": cur_lat,
-                "lon": cur_lon,
-                # The model predicts lat/lon only, so retain the last known altitude.
-                "altitude": last.get("altitude"),
-                "timestamp": last["timestamp"] + step * STEP_SECONDS,
-                "pred": True,
-            })
-
-            # Feed the predicted movement back into the next model step.
-            v_lat = float(delta_lat) / STEP_SECONDS
-            v_lon = float(delta_lon) / STEP_SECONDS
-
-        if not forecast_valid or len(predicted_rows) != N_PREDICTED_STEPS + 1:
-            print(f"Skipping forecast for {icao}/{callsign}: model produced invalid coordinates")
+        predicted_rows = _make_prediction_points(icao, callsign, real_points, predicted_points, model, scaler)
+        if predicted_rows is None:
+            # A trajectory with too few real points, duplicate timestamps only,
+            # invalid coordinates, or an already complete forecast is skipped.
             skipped_count += 1
             continue
 
@@ -388,55 +315,152 @@ def predict_and_store_trajectories(model, scaler):
     return inserted_count
 
 
+def _make_prediction_points(icao, callsign, real_points, predicted_points, model, scaler):
+    """Return an anchor and forecast points, or None when a forecast is not possible/needed."""
+    if len(real_points) < 2:
+        return None
+
+    last = real_points[-1]
+    previous = next(
+        (point for point in reversed(real_points[:-1])
+         if point["timestamp"] < last["timestamp"]),
+        None,
+    )
+    if previous is None:
+        return None
+
+    dt = last["timestamp"] - previous["timestamp"]
+    if dt <= 0:
+        return None
+
+    expected_timestamps = {
+        last["timestamp"],
+        *(last["timestamp"] + step * STEP_SECONDS for step in range(1, N_PREDICTED_STEPS + 1)),
+    }
+    existing_pred_timestamps = {point["timestamp"] for point in predicted_points}
+    if expected_timestamps.issubset(existing_pred_timestamps):
+        return None
+
+    cur_lat = last["lat"]
+    cur_lon = last["lon"]
+    v_lat = (last["lat"] - previous["lat"]) / dt
+    v_lon = (last["lon"] - previous["lon"]) / dt
+
+    # Match the database mode: mark the last real point as a prediction anchor.
+    predicted_rows = [{
+        "icao": icao,
+        "callsign": callsign,
+        "lat": last["lat"],
+        "lon": last["lon"],
+        "altitude": last.get("altitude"),
+        "timestamp": last["timestamp"],
+        "pred": True,
+    }]
+
+    for step in range(1, N_PREDICTED_STEPS + 1):
+        features = np.array([[cur_lat, cur_lon, v_lat, v_lon]], dtype=np.float64)
+        delta_lat, delta_lon = model.predict(scaler.transform(features))[0]
+        cur_lat += float(delta_lat)
+        cur_lon += float(delta_lon)
+
+        # Wrap longitude at the antimeridian; reject impossible latitude.
+        cur_lon = ((cur_lon + 180.0) % 360.0) - 180.0
+        if not np.isfinite(cur_lat) or not np.isfinite(cur_lon) or not -90 <= cur_lat <= 90:
+            return None
+
+        predicted_rows.append({
+            "icao": icao,
+            "callsign": callsign,
+            "lat": cur_lat,
+            "lon": cur_lon,
+            # The model predicts lat/lon only, so retain the last known altitude.
+            "altitude": last.get("altitude"),
+            "timestamp": last["timestamp"] + step * STEP_SECONDS,
+            "pred": True,
+        })
+
+        v_lat = float(delta_lat) / STEP_SECONDS
+        v_lon = float(delta_lon) / STEP_SECONDS
+
+    if len(predicted_rows) != N_PREDICTED_STEPS + 1:
+        return None
+    return predicted_rows
+
+
 def expire_old_messages():
     """Mark unused messages older than 24 hours as expired."""
     cutoff_timestamp = int(time.time()) - 86400
 
     response = (
         supabase.table("raw_msg")
-        .update({
-            "used": True,
-            "error": False
-        })
+        .update({"used": True, "error": False})
         .eq("used", False)
         .lt("timestamp", cutoff_timestamp)
         .execute()
     )
 
     expired_count = len(response.data or [])
-    print(
-        f"Expired {expired_count} old messages "
-        f"(older than 24 hours)."
-    )
+    print(f"Expired {expired_count} old messages (older than 24 hours).")
+
 
 class ADSBClient:
-    def __init__(self):
+    def __init__(self, backup_mode=False):
         super(ADSBClient, self).__init__()
-        self.callsigns = {}  # ICAO -> callsign
-        self.buffers = {}    # ICAO -> list of pending messages
-
-        # ICAO -> latest even/odd CPR position messages
-        # self.cpr_cache = {}
+        self.backup_mode = backup_mode
+        self.callsigns = {}  # ICAO -> latest callsign
+        self.buffers = {}    # ICAO -> decoded messages waiting for a callsign
+        self.local_positions = []
+        self.local_velocities = []
 
     def mark_message(self, message, error=False, reason=""):
-        """Update message status in Supabase."""
+        """Mark a message in Supabase, or report its local status in backup mode."""
+        message_id = message.get("id", "?")
+        if self.backup_mode:
+            status = "ERROR" if error else "PROCESSED"
+            print(f"Message {message_id}: {status}" + (f" - {reason}" if reason else ""))
+            return
+
         try:
             supabase.table("raw_msg").update({
                 "used": True,
                 "error": error
-            }).eq("id", message["id"]).execute()
+            }).eq("id", message_id).execute()
 
             status = "ERROR" if error else "PROCESSED"
-            print(
-                f"Message {message['id']}: {status}"
-                + (f" - {reason}" if reason else "")
-            )
-
-        except Exception as e:
-            print(
-                f"Failed to update message {message['id']}: {e}"
-            )
+            print(f"Message {message_id}: {status}" + (f" - {reason}" if reason else ""))
+        except Exception as exc:
+            print(f"Failed to update message {message_id}: {exc}")
             raise
+
+    def _store_position(self, icao, callsign, lat, lon, altitude, timestamp):
+        row = {
+            "icao": icao,
+            "callsign": callsign,
+            "lat": float(lat),
+            "lon": float(lon),
+            "altitude": altitude,
+            "timestamp": int(timestamp),
+            "pred": False,
+        }
+        if self.backup_mode:
+            self.local_positions.append(row)
+        else:
+            supabase.table("position_data").insert(row).execute()
+
+    def _store_velocity(self, icao, callsign, speed, heading, vertical_rate, speed_type, timestamp):
+        row = {
+            "icao": icao,
+            "callsign": callsign,
+            "speed": speed,
+            "heading": heading,
+            "vertical_rate": vertical_rate,
+            "speed_type": speed_type,
+            "timestamp": int(timestamp),
+        }
+        if self.backup_mode:
+            self.local_velocities.append(row)
+        else:
+            supabase.table("velocity_data").insert(row).execute()
 
     def flush_buffer(self, icao):
         """Process buffered messages once a callsign is available."""
@@ -454,28 +478,18 @@ class ADSBClient:
             entry = pending[0]
 
             if entry["type"] == "position":
-                supabase.table("position_data").insert({
-                    "icao": icao,
-                    "callsign": callsign,
-                    "lat": entry["lat"],
-                    "lon": entry["lon"],
-                    "altitude": entry["altitude"],
-                    "timestamp": entry["timestamp"],
-                    "pred": False
-                }).execute()
+                self._store_position(
+                    icao, callsign, entry["lat"], entry["lon"],
+                    entry["altitude"], entry["timestamp"]
+                )
 
             elif entry["type"] == "velocity":
-                supabase.table("velocity_data").insert({
-                    "icao": icao,
-                    "callsign": callsign,
-                    "speed": entry["speed"],
-                    "heading": entry["heading"],
-                    "vertical_rate": entry["vertical_rate"],
-                    "speed_type": entry["speed_type"],
-                    "timestamp": entry["timestamp"]
-                }).execute()
+                self._store_velocity(
+                    icao, callsign, entry["speed"], entry["heading"],
+                    entry["vertical_rate"], entry["speed_type"], entry["timestamp"]
+                )
 
-            # Mark used only after the data insert succeeds.
+            # Mark used only after the data insert succeeds in database mode.
             self.mark_message(
                 {"id": entry["msg_id"]},
                 error=False,
@@ -490,7 +504,6 @@ class ADSBClient:
                     reason="Paired CPR message processed"
                 )
 
-            # Remove only the successfully processed entry.
             pending.pop(0)
 
         del self.buffers[icao]
@@ -504,11 +517,7 @@ class ADSBClient:
 
             # --- VALIDATE MESSAGE LENGTH ---
             if not isinstance(msg, str) or len(msg) != 28:
-                self.mark_message(
-                    message,
-                    error=True,
-                    reason="Invalid message length"
-                )
+                self.mark_message(message, error=True, reason="Invalid message length")
                 continue
 
             # --- VALIDATE DOWNLINK FORMAT AND CRC ---
@@ -516,214 +525,357 @@ class ADSBClient:
                 df = pms.df(msg)
 
                 if df != 17:
-                    self.mark_message(
-                        message,
-                        error=True,
-                        reason="Not an ADS-B message (DF != 17)"
-                    )
+                    self.mark_message(message, error=True, reason="Not an ADS-B message (DF != 17)")
                     continue
 
                 if pms.crc(msg) != 0:
-                    self.mark_message(
-                        message,
-                        error=True,
-                        reason="CRC validation failed"
-                    )
+                    self.mark_message(message, error=True, reason="CRC validation failed")
                     continue
 
-            except Exception as e:
-                # Parsing/validation failure, not a database failure.
-                self.mark_message(
-                    message,
-                    error=True,
-                    reason=f"Message validation exception: {e}"
-                )
+            except Exception as exc:
+                self.mark_message(message, error=True, reason=f"Message validation exception: {exc}")
                 continue
 
             # --- EXTRACT AIRCRAFT INFORMATION ---
             try:
                 raw_timestamp = message.get("timestamp")
                 if raw_timestamp is None:
-                    self.mark_message(
-                        message,
-                        error=True,
-                        reason="Missing message timestamp"
-                    )
+                    self.mark_message(message, error=True, reason="Missing message timestamp")
                     continue
                 try:
                     timestamp = int(raw_timestamp)
                 except (TypeError, ValueError):
-                    self.mark_message(
-                        message,
-                        error=True,
-                        reason="Invalid message timestamp"
-                    )
+                    self.mark_message(message, error=True, reason="Invalid message timestamp")
                     continue
 
                 icao = normalize_icao(pms.adsb.icao(msg))
+                if not icao:
+                    self.mark_message(message, error=True, reason="Could not decode ICAO address")
+                    continue
                 tc = pms.adsb.typecode(msg)
 
                 # --- CALLSIGN: TYPE CODES 1-4 ---
                 if 1 <= tc <= 4:
-                    callsign = pms.adsb.callsign(msg).strip()
+                    callsign_value = pms.adsb.callsign(msg)
+                    callsign = callsign_value.strip() if callsign_value else ""
 
                     if not callsign:
-                        self.mark_message(
-                            message,
-                            error=True,
-                            reason="Empty callsign"
-                        )
+                        self.mark_message(message, error=True, reason="Empty callsign")
                         continue
 
                     self.callsigns[icao] = callsign
                     print(f"Callsign updated: {icao} -> {callsign}")
-
-                    # Flush buffered messages before marking the
-                    # callsign message as successfully processed.
                     self.flush_buffer(icao)
-
-                    self.mark_message(
-                        message,
-                        error=False,
-                        reason="Callsign processed"
-                    )
+                    self.mark_message(message, error=False, reason="Callsign processed")
                     continue
 
                 callsign = self.callsigns.get(icao)
 
                 # --- POSITION: TYPE CODES 5-18 ---
                 if 5 <= tc <= 18:
-                    # Decode a single message against the receiver's location.
-                    # Airborne (TC 9-18) must be within ~180 NM of the reference,
-                    # surface (TC 5-8) within ~45 NM.
-                    lat, lon = pms.adsb.position_with_ref(
-                        msg, det_coords[0], det_coords[1]
-                    )
+                    # Decode a single message against the receiver's reference location.
+                    # This retains the position-decoding method used by the original decoder.
+                    lat, lon = pms.adsb.position_with_ref(msg, det_coords[0], det_coords[1])
 
                     if lat is None or lon is None:
-                        self.mark_message(
-                            message,
-                            error=True,
-                            reason="Could not decode position"
-                        )
+                        self.mark_message(message, error=True, reason="Could not decode position")
                         continue
 
-                    altitude = (
-                        pms.adsb.altitude(msg)
-                        if 9 <= tc <= 18
-                        else None
-                    )
+                    altitude = pms.adsb.altitude(msg) if 9 <= tc <= 18 else None
 
                     if callsign:
-                        supabase.table("position_data").insert({
-                            "icao": icao,
-                            "callsign": callsign,
-                            "lat": lat,
-                            "lon": lon,
-                            "altitude": altitude,
-                            "timestamp": timestamp,
-                            "pred": False
-                        }).execute()
-
-                        self.mark_message(
-                            message,
-                            error=False,
-                            reason="Position processed"
-                        )
-
+                        self._store_position(icao, callsign, lat, lon, altitude, timestamp)
+                        self.mark_message(message, error=False, reason="Position processed")
                     else:
-                        # No callsign yet: buffer the decoded position.
+                        # No callsign yet: hold the decoded record until one appears.
                         self.buffers.setdefault(icao, []).append({
-                            "msg_id": message["id"],
+                            "msg_id": message.get("id"),
                             "type": "position",
                             "lat": lat,
                             "lon": lon,
                             "altitude": altitude,
-                            "timestamp": timestamp
+                            "timestamp": timestamp,
                         })
 
-                # --- VELOCITY: TYPE CODE 19 ---  
+                # --- VELOCITY: TYPE CODE 19 ---
                 elif tc == 19:
                     velocity = pms.adsb.velocity(msg)
 
-                    speed = (
-                        int(velocity[0])
-                        if velocity[0] is not None else None
-                    )
-                    heading = (
-                        int(velocity[1])
-                        if velocity[1] is not None else None
-                    )
-                    vertical_rate = (
-                        int(velocity[2])
-                        if velocity[2] is not None else None
-                    )
+                    speed = int(velocity[0]) if velocity[0] is not None else None
+                    heading = int(velocity[1]) if velocity[1] is not None else None
+                    vertical_rate = int(velocity[2]) if velocity[2] is not None else None
 
-                    # The database requires a non-null heading.
-                    # Reject this message if pyModeS cannot decode one.
                     if heading is None:
-                        self.mark_message(
-                            message,
-                            error=True,
-                            reason="Velocity message has no heading"
-                        )
+                        self.mark_message(message, error=True, reason="Velocity message has no heading")
                         continue
 
                     if callsign:
-                        supabase.table("velocity_data").insert({
-                            "icao": icao,
-                            "callsign": callsign,
-                            "speed": speed,
-                            "heading": heading,
-                            "vertical_rate": vertical_rate,
-                            "speed_type": velocity[3],
-                            "timestamp": timestamp
-                        }).execute()
-
-                        self.mark_message(
-                            message,
-                            error=False,
-                            reason="Velocity processed"
+                        self._store_velocity(
+                            icao, callsign, speed, heading, vertical_rate, velocity[3], timestamp
                         )
-
+                        self.mark_message(message, error=False, reason="Velocity processed")
                     else:
                         self.buffers.setdefault(icao, []).append({
-                            "msg_id": message["id"],
+                            "msg_id": message.get("id"),
                             "type": "velocity",
                             "speed": speed,
                             "heading": heading,
                             "vertical_rate": vertical_rate,
                             "speed_type": velocity[3],
-                            "timestamp": timestamp
+                            "timestamp": timestamp,
                         })
 
                 # --- UNSUPPORTED TYPE CODE ---
                 else:
-                    self.mark_message(
-                        message,
-                        error=True,
-                        reason=f"Unsupported type code: {tc}"
+                    self.mark_message(message, error=True, reason=f"Unsupported type code: {tc}")
+
+            except Exception as exc:
+                # Database/API errors are intentionally not marked as message errors.
+                # In backup mode, this also keeps an individual parsing issue from stopping the run.
+                print(f"Error processing message {message.get('id', '?')}: {exc}")
+
+
+def load_backup_messages(path):
+    """Load valid Message,Timestamp records, skipping corrupted CSV lines.
+
+    The backup format is intentionally simple: one unquoted ADS-B message and
+    one integer timestamp per physical line. A valid message must be exactly
+    28 hexadecimal characters. Timestamps with 13 digits are interpreted as
+    Unix milliseconds; 10-digit timestamps are treated as Unix seconds.
+
+    The source file is never modified. Malformed lines are ignored and reported.
+    """
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Backup input CSV not found: {path}")
+
+    messages = []
+    invalid_count = 0
+    invalid_examples = []
+    line_count = 0
+    header_found = False
+    message_index = None
+    timestamp_index = None
+
+    # Read physical lines rather than using pandas' CSV parser. That way a
+    # damaged line with extra commas/quotes does not stop the entire backup.
+    with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as csv_file:
+        for line_number, raw_line in enumerate(csv_file, start=1):
+            line_count += 1
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            fields = [field.strip() for field in line.split(",")]
+
+            if not header_found:
+                normalized_header = [field.lower() for field in fields]
+                if len(normalized_header) != 2 or "message" not in normalized_header or "timestamp" not in normalized_header:
+                    raise ValueError(
+                        f"Backup CSV {path} must start with a two-column 'Message,Timestamp' header; "
+                        f"found {fields!r} on line {line_number}."
                     )
+                message_index = normalized_header.index("message")
+                timestamp_index = normalized_header.index("timestamp")
+                header_found = True
+                continue
 
-            except Exception as e:
-                # Do not mark the message as erroneous here:
-                # this could be a temporary database/API failure.
-                # Leave it unused so it can be retried.
-                print(
-                    f"Error processing message {message['id']}: {e}"
-                )
+            reason = None
+            if len(fields) != 2:
+                reason = f"expected 2 comma-separated fields, found {len(fields)}"
+            else:
+                raw_message = fields[message_index].upper()
+                raw_timestamp = fields[timestamp_index]
+
+                if re.fullmatch(r"[0-9A-F]{28}", raw_message) is None:
+                    reason = "message is not exactly 28 hexadecimal characters"
+                elif re.fullmatch(r"[0-9]+", raw_timestamp) is None:
+                    reason = "timestamp is not a non-negative integer"
+                else:
+                    try:
+                        timestamp_value = int(raw_timestamp)
+                        timestamp = (
+                            timestamp_value // 1000
+                            if timestamp_value >= 100_000_000_000
+                            else timestamp_value
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        reason = "timestamp could not be parsed"
+
+            if reason is not None:
+                invalid_count += 1
+                if len(invalid_examples) < 10:
+                    invalid_examples.append((line_number, reason, line[:120]))
+                continue
+
+            messages.append({
+                # Use the source line number for helpful diagnostics.
+                "id": line_number,
+                "msg": raw_message,
+                "timestamp": timestamp,
+                "used": False,
+            })
+
+    if not header_found:
+        raise ValueError(f"Backup CSV {path} is empty or has no Message,Timestamp header.")
+
+    # Stable chronological ordering lets the callsign cache see earlier
+    # identification messages before processing later positions.
+    messages.sort(key=lambda item: (item["timestamp"], item["id"]))
+
+    print(
+        f"Read {line_count:,} physical line(s) from {path}; "
+        f"loaded {len(messages):,} valid ADS-B message(s)."
+    )
+    if invalid_count:
+        print(f"Skipped {invalid_count:,} malformed/corrupted data line(s).")
+        for bad_line_number, reason, example in invalid_examples:
+            print(f"  Line {bad_line_number}: {reason}: {example!r}")
+        if invalid_count > len(invalid_examples):
+            print(f"  ... plus {invalid_count - len(invalid_examples):,} additional malformed line(s).")
+
+    return messages
 
 
-det_coords = [-23.64699287757069, -46.57313694232773]
-supabase: Client
+def build_local_trajectory_rows(positions):
+    """Group decoded positions by (ICAO, callsign) into visualizer-compatible rows."""
+    grouped = defaultdict(list)
+    for point in positions:
+        icao = normalize_icao(point.get("icao"))
+        callsign = point.get("callsign")
+        callsign = str(callsign).strip() if callsign is not None else ""
+        if not icao or not callsign:
+            continue
+
+        lat = _number(point.get("lat"))
+        lon = _number(point.get("lon"))
+        timestamp = _number(point.get("timestamp"))
+        if lat is None or lon is None or timestamp is None:
+            continue
+
+        grouped[(icao, callsign)].append({
+            "lat": lat,
+            "lon": lon,
+            "altitude": point.get("altitude"),
+            "timestamp": int(timestamp),
+            "pred": bool(point.get("pred", False)),
+        })
+
+    trajectory_rows = []
+    for row_id, ((icao, callsign), points) in enumerate(sorted(grouped.items()), start=1):
+        points.sort(key=lambda point: point["timestamp"])
+        trajectory_rows.append({
+            "id": row_id,
+            "icao": icao,
+            "callsign": callsign,
+            "trajectory": points,
+        })
+
+    return trajectory_rows
 
 
-def main():
+def add_predictions_to_local_trajectories(trajectory_rows, model, scaler):
+    """Append forecast anchor and future points to each local trajectory in memory."""
+    added_trajectories = 0
+    skipped_trajectories = 0
+
+    for row in trajectory_rows:
+        points = row["trajectory"]
+        real_points = sorted(
+            (point for point in points if not _is_predicted_point(point)),
+            key=lambda point: point["timestamp"],
+        )
+        existing_predicted = [point for point in points if _is_predicted_point(point)]
+        forecast = _make_prediction_points(
+            row["icao"], row["callsign"], real_points, existing_predicted, model, scaler
+        )
+        if forecast is None:
+            skipped_trajectories += 1
+            continue
+
+        # Keep all real points first, followed by the forecast anchor and future points,
+        # matching the existing trajectory export convention (including the duplicate
+        # timestamp at the real/predicted boundary).
+        row["trajectory"].extend({
+            "lat": point["lat"],
+            "lon": point["lon"],
+            "altitude": point.get("altitude"),
+            "timestamp": point["timestamp"],
+            "pred": True,
+        } for point in forecast)
+        added_trajectories += 1
+
+    print(
+        f"Local prediction pass finished: added predictions to {added_trajectories} trajectory/trajectories; "
+        f"skipped {skipped_trajectories}."
+    )
+
+
+def write_local_trajectories_csv(trajectory_rows, output_path):
+    """Write trajectories using the CSV schema expected by the visualizer."""
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(output_dir, exist_ok=True)
+
+    with open(output_path, "w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(
+            csv_file,
+            fieldnames=["id", "icao", "callsign", "trajectory"],
+        )
+        writer.writeheader()
+        for row in trajectory_rows:
+            writer.writerow({
+                "id": row["id"],
+                "icao": row["icao"],
+                "callsign": row["callsign"],
+                "trajectory": json.dumps(
+                    row["trajectory"], separators=(",", ":"), ensure_ascii=False
+                ),
+            })
+
+    print(f"Wrote {len(trajectory_rows):,} trajectory row(s) to {output_path}.")
+
+
+def run_backup_mode(input_path=DEFAULT_BACKUP_INPUT, output_path=DEFAULT_BACKUP_OUTPUT):
+    """Decode an ADS-B backup CSV entirely locally, without connecting to Supabase."""
+    print("Running in local backup mode; Supabase will not be accessed.")
+    messages = load_backup_messages(input_path)
+
+    client = ADSBClient(backup_mode=True)
+    client.handle_messages(messages)
+
+    unassigned = sum(len(entries) for entries in client.buffers.values())
+    if unassigned:
+        print(
+            f"Warning: {unassigned} decoded message(s) could not be assigned to a callsign "
+            "because no callsign message was found for that ICAO."
+        )
+
+    print(
+        f"Decoding finished: {len(client.local_positions):,} position(s), "
+        f"{len(client.local_velocities):,} velocity message(s) decoded."
+    )
+
+    trajectories = build_local_trajectory_rows(client.local_positions)
+    if not trajectories:
+        print("No trajectories were decoded; writing an empty CSV with the required header.")
+
+    # Predictions are local as well. The decoder and output still work if training
+    # data is not available; in that case the CSV contains only real points.
+    try:
+        prediction_model, prediction_scaler = train_prediction_model()
+        add_predictions_to_local_trajectories(trajectories, prediction_model, prediction_scaler)
+    except Exception as exc:
+        print(f"WARNING: trajectory prediction is disabled for this run: {exc}")
+
+    write_local_trajectories_csv(trajectories, output_path)
+
+
+def run_database_mode():
+    """Run the original continuous Supabase-backed decoder."""
     global supabase
 
     load_dotenv()
-    url: str = os.environ.get("SUPABASE_URL")
-    key: str = os.environ.get("SUPABASE_KEY")
+    url = os.environ.get("SUPABASE_URL")
+    key = os.environ.get("SUPABASE_KEY")
     if not url or not key:
         raise RuntimeError("SUPABASE_URL and SUPABASE_KEY must be set in the environment or .env file")
     supabase = create_client(url, key)
@@ -756,8 +908,8 @@ def main():
                 else:
                     print("Skipping trajectory prediction because the model is unavailable.")
 
-            except Exception as e:
-                print(f"Error during trajectory prediction cycle: {e}")
+            except Exception as exc:
+                print(f"Error during trajectory prediction cycle: {exc}")
 
             finally:
                 # 3. Rebuild trajectories again so the table includes newly inserted
@@ -765,17 +917,48 @@ def main():
                 try:
                     supabase.rpc("run_database_chores").execute()
                     print("Final database chores completed successfully.")
-                except Exception as e:
-                    print(f"Error running final database chores: {e}")
+                except Exception as exc:
+                    print(f"Error running final database chores: {exc}")
 
                 last_db_chore_timestamp = time.time()
 
-        # Fetch and process new ADS-B messages.
         print("Fetching raw messages...")
         messages = fetch_all_rows("raw_msg")
         client.handle_messages(messages)
-
         time.sleep(5)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Decode ADS-B messages and build trajectories.")
+    parser.add_argument(
+        "--backup",
+        action="store_true",
+        help="Decode adsb_backup.csv locally and write trajectory_backup.csv without using Supabase.",
+    )
+    parser.add_argument(
+        "--backup-file",
+        default=DEFAULT_BACKUP_INPUT,
+        help=f"Input backup CSV (default: {DEFAULT_BACKUP_INPUT}). Used with --backup.",
+    )
+    parser.add_argument(
+        "--output",
+        default=DEFAULT_BACKUP_OUTPUT,
+        help=f"Output trajectory CSV (default: {DEFAULT_BACKUP_OUTPUT}). Used with --backup.",
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    if args.backup:
+        run_backup_mode(args.backup_file, args.output)
+    else:
+        run_database_mode()
+
+
+# Set this to the receiver/reference location used by the existing decoder.
+det_coords = [-23.64699287757069, -46.57313694232773]
+supabase: Client
 
 
 if __name__ == "__main__":

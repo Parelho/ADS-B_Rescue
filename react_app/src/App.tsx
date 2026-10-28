@@ -23,9 +23,11 @@ const DEFAULT_LAYER_VISIBILITY: MapLayerVisibility = {
 export default function App() {
   const [startDateTime, setStartDateTime] = useState("");
   const [endDateTime, setEndDateTime] = useState("");
+  const [useBackup, setUseBackup] = useState(false);
   const { planes, loading, refresh, lastUpdatedAt } = usePlanes(
     startDateTime,
     endDateTime,
+    useBackup,
   );
   const { airports, error: airportsError } = useAirports();
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -119,6 +121,17 @@ export default function App() {
               className={`h-5 w-5 ${loading ? "animate-spin" : ""}`}
               aria-hidden="true"
             />
+          </button>
+          <button
+            className={`px-3 h-11 rounded-full border-2 text-xs font-semibold transition-colors ${
+              useBackup
+                ? "border-amber-500 bg-amber-50 text-amber-700 hover:bg-amber-100"
+                : "border-gray-300 bg-white text-gray-700 hover:bg-gray-100"
+            }`}
+            onClick={() => setUseBackup((prev) => !prev)}
+            title="Alternar entre Supabase e o arquivo CSV de backup"
+          >
+            {useBackup ? "Usando CSV (Backup)" : "Usando Supabase"}
           </button>
           <span
             className="whitespace-nowrap text-sm text-gray-600 max-[800px]:text-xs"
