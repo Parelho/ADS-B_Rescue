@@ -6,7 +6,8 @@ import json
 import os
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
@@ -411,12 +412,22 @@ class ADSBClient:
         self.buffers = {}    # ICAO -> decoded messages waiting for a callsign
         self.local_positions = []
         self.local_velocities = []
+        self.status_counts = Counter()
+        self.reason_counts = Counter()
+        # Backup mode keeps the latest even/odd CPR position message for each
+        # aircraft so positions can be decoded globally when a pair is available.
+        self.cpr_cache = {}
+        self.cpr_pair_decodes = 0
+        self.pending_cpr_message_ids = set()
 
     def mark_message(self, message, error=False, reason=""):
         """Mark a message in Supabase, or report its local status in backup mode."""
         message_id = message.get("id", "?")
         if self.backup_mode:
             status = "ERROR" if error else "PROCESSED"
+            self.status_counts[status] += 1
+            if reason:
+                self.reason_counts[reason] += 1
             print(f"Message {message_id}: {status}" + (f" - {reason}" if reason else ""))
             return
 
@@ -461,6 +472,71 @@ class ADSBClient:
             self.local_velocities.append(row)
         else:
             supabase.table("velocity_data").insert(row).execute()
+
+    @staticmethod
+    def _position_type_family(typecode):
+        """Return the CPR family for a position type code."""
+        if 5 <= typecode <= 8:
+            return "surface"
+        if 9 <= typecode <= 18:
+            return "airborne_baro"
+        if 20 <= typecode <= 22:
+            return "airborne_gnss"
+        return None
+
+    def _decode_backup_position(self, msg, icao, typecode, timestamp, message_id):
+        """Try global even/odd CPR first, returning coordinates and paired ID.
+
+        pyModeS global CPR decoding uses the even and odd frames together. If a
+        suitable pair is unavailable, the caller can fall back to position_with_ref.
+        """
+        # CPR format flag is bit 54 of the 112-bit Mode-S message (0=even, 1=odd).
+        odd_flag = (int(msg, 16) >> 58) & 1
+        parity = "odd" if odd_flag else "even"
+        frame = {
+            "msg": msg,
+            "timestamp": int(timestamp),
+            "id": message_id,
+            "typecode": typecode,
+            "family": self._position_type_family(typecode),
+        }
+
+        aircraft_frames = self.cpr_cache.setdefault(icao, {})
+        aircraft_frames[parity] = frame
+        even = aircraft_frames.get("even")
+        odd = aircraft_frames.get("odd")
+
+        if not even or not odd or even["id"] == odd["id"]:
+            return None, None, int(timestamp), None
+
+        if not even["family"] or even["family"] != odd["family"]:
+            return None, None, int(timestamp), None
+
+        max_pair_age = 25 if even["family"] == "surface" else 10
+        if abs(even["timestamp"] - odd["timestamp"]) > max_pair_age:
+            return None, None, int(timestamp), None
+
+        try:
+            lat, lon = pms.adsb.position(
+                even["msg"],
+                odd["msg"],
+                even["timestamp"],
+                odd["timestamp"],
+                det_coords[0],
+                det_coords[1],
+            )
+        except Exception:
+            # A mismatched or otherwise unusable pair should not prevent trying
+            # the single-message reference decoder in the caller.
+            return None, None, int(timestamp), None
+
+        if lat is None or lon is None:
+            return None, None, int(timestamp), None
+
+        paired_frame = odd if message_id == even["id"] else even
+        self.cpr_pair_decodes += 1
+        pair_timestamp = max(even["timestamp"], odd["timestamp"])
+        return lat, lon, pair_timestamp, paired_frame["id"]
 
     def flush_buffer(self, icao):
         """Process buffered messages once a callsign is available."""
@@ -571,31 +647,86 @@ class ADSBClient:
 
                 callsign = self.callsigns.get(icao)
 
-                # --- POSITION: TYPE CODES 5-18 ---
-                if 5 <= tc <= 18:
-                    # Decode a single message against the receiver's reference location.
-                    # This retains the position-decoding method used by the original decoder.
-                    lat, lon = pms.adsb.position_with_ref(msg, det_coords[0], det_coords[1])
+                # --- POSITION: TYPE CODES 5-18 AND 20-22 ---
+                if 5 <= tc <= 18 or 20 <= tc <= 22:
+                    paired_msg_id = None
+                    position_timestamp = timestamp
+                    decoded_by_pair = False
+
+                    # The backup decoder should not depend solely on the fixed
+                    # receiver reference. Prefer global CPR when an opposite-parity
+                    # frame for this aircraft is available.
+                    if self.backup_mode:
+                        lat, lon, position_timestamp, paired_msg_id = self._decode_backup_position(
+                            msg, icao, tc, timestamp, message.get("id")
+                        )
+                        decoded_by_pair = lat is not None and lon is not None
+                    else:
+                        lat, lon = None, None
+
+                    # Fallback for sparse backups (or the existing database mode):
+                    # a single CPR frame can be decoded if the reference is nearby.
+                    if lat is None or lon is None:
+                        try:
+                            lat, lon = pms.adsb.position_with_ref(
+                                msg, det_coords[0], det_coords[1]
+                            )
+                        except Exception:
+                            lat, lon = None, None
+                        position_timestamp = timestamp
+                        paired_msg_id = None
 
                     if lat is None or lon is None:
-                        self.mark_message(message, error=True, reason="Could not decode position")
+                        if self.backup_mode:
+                            # Keep this frame available for a later even/odd pair.
+                            # Do not count it as bad yet: its coordinates may be
+                            # recoverable when the matching CPR frame is encountered.
+                            self.pending_cpr_message_ids.add(message.get("id"))
+                            print(
+                                f"Message {message.get('id', '?')}: waiting for a matching CPR frame; "
+                                "single-message position decoding failed"
+                            )
+                        else:
+                            self.mark_message(message, error=True, reason="Could not decode position")
                         continue
 
-                    altitude = pms.adsb.altitude(msg) if 9 <= tc <= 18 else None
+                    altitude = pms.adsb.altitude(msg) if (9 <= tc <= 18 or 20 <= tc <= 22) else None
+                    paired_was_pending = (
+                        self.backup_mode and paired_msg_id in self.pending_cpr_message_ids
+                    )
+                    if paired_was_pending:
+                        self.pending_cpr_message_ids.discard(paired_msg_id)
 
                     if callsign:
-                        self._store_position(icao, callsign, lat, lon, altitude, timestamp)
-                        self.mark_message(message, error=False, reason="Position processed")
+                        self._store_position(
+                            icao, callsign, lat, lon, altitude, position_timestamp
+                        )
+                        self.mark_message(
+                            message,
+                            error=False,
+                            reason="Position decoded with global CPR" if decoded_by_pair else "Position processed",
+                        )
+                        if paired_was_pending:
+                            self.mark_message(
+                                {"id": paired_msg_id},
+                                error=False,
+                                reason="Paired CPR message processed",
+                            )
                     else:
                         # No callsign yet: hold the decoded record until one appears.
-                        self.buffers.setdefault(icao, []).append({
+                        # Only attach the paired ID if that frame was also waiting
+                        # for CPR decoding; already-decoded frames need no second mark.
+                        buffer_entry = {
                             "msg_id": message.get("id"),
                             "type": "position",
                             "lat": lat,
                             "lon": lon,
                             "altitude": altitude,
-                            "timestamp": timestamp,
-                        })
+                            "timestamp": position_timestamp,
+                        }
+                        if paired_was_pending:
+                            buffer_entry["paired_msg_id"] = paired_msg_id
+                        self.buffers.setdefault(icao, []).append(buffer_entry)
 
                 # --- VELOCITY: TYPE CODE 19 ---
                 elif tc == 19:
@@ -633,6 +764,33 @@ class ADSBClient:
                 # Database/API errors are intentionally not marked as message errors.
                 # In backup mode, this also keeps an individual parsing issue from stopping the run.
                 print(f"Error processing message {message.get('id', '?')}: {exc}")
+
+
+def print_timestamp_coverage(label, timestamps):
+    """Print UTC date coverage and point/message counts for troubleshooting."""
+    valid_timestamps = []
+    for value in timestamps:
+        number = _number(value)
+        if number is not None:
+            valid_timestamps.append(int(number))
+
+    print(f"\n{label}:")
+    if not valid_timestamps:
+        print("  No timestamps available.")
+        return
+
+    first = datetime.fromtimestamp(min(valid_timestamps), tz=timezone.utc)
+    last = datetime.fromtimestamp(max(valid_timestamps), tz=timezone.utc)
+    print(f"  Earliest: {first.isoformat()}")
+    print(f"  Latest:   {last.isoformat()}")
+
+    per_day = Counter(
+        datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+        for ts in valid_timestamps
+    )
+    print("  Records per UTC day:")
+    for day, count in sorted(per_day.items()):
+        print(f"    {day}: {count:,}")
 
 
 def load_backup_messages(path):
@@ -733,6 +891,10 @@ def load_backup_messages(path):
         if invalid_count > len(invalid_examples):
             print(f"  ... plus {invalid_count - len(invalid_examples):,} additional malformed line(s).")
 
+    print_timestamp_coverage(
+        "Backup input timestamp coverage (UTC)",
+        [message["timestamp"] for message in messages],
+    )
     return messages
 
 
@@ -852,6 +1014,26 @@ def run_backup_mode(input_path=DEFAULT_BACKUP_INPUT, output_path=DEFAULT_BACKUP_
     print(
         f"Decoding finished: {len(client.local_positions):,} position(s), "
         f"{len(client.local_velocities):,} velocity message(s) decoded."
+    )
+    print(
+        "Message handling summary: "
+        f"{client.status_counts.get('PROCESSED', 0):,} processed/accepted, "
+        f"{client.status_counts.get('ERROR', 0):,} rejected."
+    )
+    print(f"Global even/odd CPR position pairs decoded: {client.cpr_pair_decodes:,}.")
+    if client.pending_cpr_message_ids:
+        print(
+            f"Warning: {len(client.pending_cpr_message_ids):,} position message(s) could not be "
+            "decoded individually and had no usable opposite-parity CPR frame in the backup."
+        )
+    if client.reason_counts:
+        print("Message outcomes by reason:")
+        for reason, count in client.reason_counts.most_common():
+            print(f"  {reason}: {count:,}")
+
+    print_timestamp_coverage(
+        "Decoded position timestamp coverage (UTC)",
+        [point["timestamp"] for point in client.local_positions],
     )
 
     trajectories = build_local_trajectory_rows(client.local_positions)
