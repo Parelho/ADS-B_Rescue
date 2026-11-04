@@ -32,7 +32,7 @@ MAX_VELOCITY_TIME_DIFF_SECONDS = 60
 KNOTS_PER_METER_PER_SECOND = 1.9438444924406
 EARTH_RADIUS_METERS = 6_371_000.0
 DEFAULT_BACKUP_INPUT = "adsb_backup.csv"
-DEFAULT_BACKUP_OUTPUT = "trajectory_backup.csv"
+DEFAULT_BACKUP_OUTPUT = "./react_app/public/trajectory_backup.csv"
 
 
 def fetch_all_rows(table_name):
@@ -424,6 +424,66 @@ def attach_velocity_to_points(points, icao, callsign, velocity_index):
         )
         point["speed"] = velocity["speed"] if velocity else None
         point["heading"] = velocity["heading"] if velocity else None
+
+
+def _is_complete_trajectory_point(point):
+    """Return True only when every field exported in a trajectory point is valid.
+
+    This mirrors the SQL trajectory filter: lat, lon, altitude, timestamp,
+    speed, heading, and pred must all be present. Numeric fields must also be
+    finite, so NaN/Infinity values cannot leak into the JSON embedded in CSV.
+    """
+    required_fields = (
+        "lat", "lon", "altitude", "timestamp", "speed", "heading", "pred"
+    )
+    if not isinstance(point, dict):
+        return False
+
+    if any(field not in point or point[field] is None for field in required_fields):
+        return False
+
+    for field in ("lat", "lon", "altitude", "timestamp", "speed", "heading"):
+        if _number(point[field]) is None:
+            return False
+
+    return True
+
+
+def filter_incomplete_local_trajectories(trajectory_rows, stage="CSV export"):
+    """Drop points with any missing/invalid trajectory field and empty flights."""
+    total_points = 0
+    kept_points = 0
+    filtered_rows = []
+    removed_empty_trajectories = 0
+
+    for row in trajectory_rows:
+        points = row.get("trajectory") or []
+        total_points += len(points)
+        complete_points = [
+            point for point in points
+            if _is_complete_trajectory_point(point)
+        ]
+        kept_points += len(complete_points)
+
+        if not complete_points:
+            removed_empty_trajectories += 1
+            continue
+
+        row["trajectory"] = complete_points
+        filtered_rows.append(row)
+
+    # Keep IDs contiguous after removing flights with no complete points.
+    for row_id, row in enumerate(filtered_rows, start=1):
+        row["id"] = row_id
+
+    trajectory_rows[:] = filtered_rows
+    dropped_points = total_points - kept_points
+    print(
+        f"Trajectory completeness filter ({stage}): kept {kept_points:,}/{total_points:,} "
+        f"point(s), dropped {dropped_points:,} incomplete point(s), and removed "
+        f"{removed_empty_trajectories:,} empty trajectory/trajectories."
+    )
+    return dropped_points, removed_empty_trajectories
 
 
 def predict_and_store_trajectories(model, scaler):
@@ -1317,7 +1377,10 @@ def add_predictions_to_local_trajectories(
 
 
 def write_local_trajectories_csv(trajectory_rows, output_path):
-    """Write trajectories using the CSV schema expected by the visualizer."""
+    """Write only complete trajectory points using the visualizer CSV schema."""
+    # Final safety net: predictions may have introduced incomplete points too.
+    filter_incomplete_local_trajectories(trajectory_rows, stage="final CSV export")
+
     output_dir = os.path.dirname(os.path.abspath(output_path))
     os.makedirs(output_dir, exist_ok=True)
 
@@ -1340,7 +1403,7 @@ def write_local_trajectories_csv(trajectory_rows, output_path):
     print(f"Wrote {len(trajectory_rows):,} trajectory row(s) to {output_path}.")
 
 
-def run_backup_mode(input_path=DEFAULT_BACKUP_INPUT, output_path=DEFAULT_BACKUP_OUTPUT):
+def run_backup_mode(input_path=DEFAULT_BACKUP_INPUT, output_path=DEFAULT_BACKUP_OUTPUT, no_drop_null=False):
     """Decode an ADS-B backup CSV entirely locally, without connecting to Supabase."""
     print("Running in local backup mode; Supabase will not be accessed.")
     messages = load_backup_messages(input_path)
@@ -1382,8 +1445,13 @@ def run_backup_mode(input_path=DEFAULT_BACKUP_INPUT, output_path=DEFAULT_BACKUP_
 
     velocity_index, predicted_velocity_timestamps = build_velocity_index(client.local_velocities)
     trajectories = build_local_trajectory_rows(client.local_positions, velocity_index)
-    if not trajectories:
-        print("No trajectories were decoded; writing an empty CSV with the required header.")
+
+    # Match the SQL chores behavior before forecasting: incomplete real points
+    # must not be used as the latest position or as model inputs.
+    if (not no_drop_null):
+        filter_incomplete_local_trajectories(trajectories, stage="before prediction")
+        if not trajectories:
+            print("No complete trajectories were decoded; writing an empty CSV with the required header.")
 
     # Predictions are local as well. The decoder and output still work if training
     # data is not available; in that case the CSV contains only real points.
@@ -1467,6 +1535,11 @@ def parse_args():
         help="Decode adsb_backup.csv locally and write trajectory_backup.csv without using Supabase.",
     )
     parser.add_argument(
+        "--no_drop_null",
+        action="store_true",
+        help="Do not drop rows with null values in the trajectory CSV (default: False). Used with --backup.",
+    )
+    parser.add_argument(
         "--backup-file",
         default=DEFAULT_BACKUP_INPUT,
         help=f"Input backup CSV (default: {DEFAULT_BACKUP_INPUT}). Used with --backup.",
@@ -1482,7 +1555,7 @@ def parse_args():
 def main():
     args = parse_args()
     if args.backup:
-        run_backup_mode(args.backup_file, args.output)
+        run_backup_mode(args.backup_file, args.output, no_drop_null=args.no_drop_null)
     else:
         run_database_mode()
 
