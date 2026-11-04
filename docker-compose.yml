@@ -1,0 +1,20 @@
+services:
+  adsb-decoder:
+    build:
+      context: .
+      dockerfile: python/Dockerfile
+    container_name: adsb-decoder
+    restart: unless-stopped
+    env_file:
+      - .env
+
+  react-app:
+    build:
+      context: ./react_app
+      args:
+        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL}
+        VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY}
+    container_name: adsb-react-app
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:8080:80"

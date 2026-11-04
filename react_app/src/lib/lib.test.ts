@@ -109,6 +109,7 @@ describe("ports match the Python implementation", () => {
       [
         {
           icao: "abc123",
+          callsign: "TEST",
           trajectory: [
             { timestamp: 1760620139, lat: 1, lon: 1, pred: false },
             { timestamp: 1760620140, lat: 2, lon: 2, pred: false },
@@ -131,6 +132,7 @@ describe("ports match the Python implementation", () => {
       [
         {
           icao: "abc123",
+          callsign: "TEST",
           trajectory: [
             { timestamp: 1760620179, lat: 1, lon: 1, pred: false },
             { timestamp: 1760620180, lat: 2, lon: 2, pred: false },
