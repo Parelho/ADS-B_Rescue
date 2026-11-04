@@ -94,6 +94,7 @@ interface Props {
   selection: Selection | null;
   focus: FocusRequest | null;
   layerVisibility: MapLayerVisibility;
+  selectedPointIndex: number;
   onSelectPlane: (plane: Plane) => void;
   onSelectAirport: (airport: Airport) => void;
   onClearSelection: () => void;
@@ -109,6 +110,7 @@ export default function PlaneMap({
   selection,
   focus,
   layerVisibility,
+  selectedPointIndex,
   onSelectPlane,
   onSelectAirport,
   onClearSelection,
@@ -154,15 +156,28 @@ export default function PlaneMap({
       <Pane name="planeMarkers" style={{ zIndex: 620 }}>
         {layerVisibility.planes &&
           plottable.map((p) => {
-            const last = p.routePoints[p.routePoints.length - 1];
+            const isSelected =
+              selectedPlane !== null &&
+              getPlaneKey(selectedPlane) === getPlaneKey(p);
+
+            // Other aircraft always show their latest position.
+            // The selected aircraft uses the slider position.
+            const pointIndex = isSelected
+              ? Math.min(
+                  Math.max(selectedPointIndex, 0),
+                  p.routePoints.length - 1,
+                )
+              : p.routePoints.length - 1;
+
+            const currentPoint = p.routePoints[pointIndex];
+
             return (
               <Marker
                 key={`plane-${getPlaneKey(p)}`}
-                position={[last.lat, last.lon]}
+                position={[currentPoint.lat, currentPoint.lon]}
                 icon={planeIcon(
-                  last.heading,
-                  selectedPlane !== null &&
-                    getPlaneKey(selectedPlane) !== getPlaneKey(p),
+                  currentPoint.heading,
+                  selectedPlane !== null && !isSelected,
                 )}
                 eventHandlers={{ click: () => onSelectPlane(p) }}
               >

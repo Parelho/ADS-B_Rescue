@@ -31,6 +31,7 @@ export default function App() {
   );
   const { airports, error: airportsError } = useAirports();
   const [selection, setSelection] = useState<Selection | null>(null);
+  const [selectedPointIndex, setSelectedPointIndex] = useState(0);
   const [layerVisibility, setLayerVisibility] = useState(DEFAULT_LAYER_VISIBILITY);
   const [focus, setFocus] = useState<FocusRequest | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -51,8 +52,15 @@ export default function App() {
 
   const selectPlane = useCallback(
     (plane: Plane, minZoom?: number) => {
-      const last = plane.routePoints[plane.routePoints.length - 1];
+      if (plane.routePoints.length === 0) return;
+  
+      const lastIndex = plane.routePoints.length - 1;
+      const last = plane.routePoints[lastIndex];
+  
+      // Start at the most recent trajectory point.
+      setSelectedPointIndex(lastIndex);
       setSelection({ kind: "plane", plane });
+  
       requestFocus(last.lat, last.lon, minZoom);
     },
     [requestFocus],
@@ -60,11 +68,17 @@ export default function App() {
 
   const selectAirport = useCallback(
     (airport: Airport) => {
+      setSelectedPointIndex(0);
       setSelection({ kind: "airport", airport });
       requestFocus(airport.lat, airport.lon);
     },
     [requestFocus],
   );
+
+  const clearSelection = useCallback(() => {
+    setSelection(null);
+    setSelectedPointIndex(0);
+  }, []);
 
   // Only planes that have a position on the map are searchable.
   const searchOptions = useMemo(() => {
@@ -102,6 +116,15 @@ export default function App() {
       ? { kind: "plane", plane: fresh }
       : null;
   }, [selection, planes]);
+
+  const effectivePointIndex =
+  currentSelection?.kind === "plane"
+    ? Math.min(
+        Math.max(selectedPointIndex, 0),
+        currentSelection.plane.routePoints.length - 1,
+      )
+    : 0;
+
   const minutesSinceUpdate = lastUpdatedAt
     ? Math.floor((now - lastUpdatedAt.getTime()) / 60_000)
     : null;
@@ -177,15 +200,19 @@ export default function App() {
           selection={currentSelection}
           focus={focus}
           layerVisibility={layerVisibility}
+          selectedPointIndex={effectivePointIndex}
           onSelectPlane={(p) => selectPlane(p)}
           onSelectAirport={selectAirport}
-          onClearSelection={() => setSelection(null)}
+          onClearSelection={clearSelection}
         />
+
         <InfoPanel
           selection={currentSelection}
           airports={airports}
           refreshing={loading}
-          onClearSelection={() => setSelection(null)}
+          selectedPointIndex={effectivePointIndex}
+          onSelectedPointIndexChange={setSelectedPointIndex}
+          onClearSelection={clearSelection}
         />
       </main>
     </div>

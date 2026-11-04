@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Clock3, MapPin, X } from "lucide-react";
+import { Clock3, MapPin, X, ChevronLeft, ChevronRight } from "lucide-react";
 import type { Airport, Selection } from "../types";
 // import { findNearbyAirport } from "../lib/airports";
 import { formatTimestamp } from "../lib/format";
@@ -8,6 +8,8 @@ interface Props {
   selection: Selection | null;
   airports: Airport[];
   refreshing: boolean;
+  selectedPointIndex: number;
+  onSelectedPointIndexChange: (index: number) => void;
   onClearSelection: () => void;
 }
 
@@ -47,6 +49,8 @@ export default function InfoPanel({
   selection,
   // airports,
   refreshing,
+  selectedPointIndex,
+  onSelectedPointIndexChange,
   onClearSelection,
 }: Props) {
   if (refreshing) {
@@ -61,39 +65,51 @@ export default function InfoPanel({
   }
 
   const isPlane = selection.kind === "plane";
-  const title = isPlane
-    ? selection.plane.callsign
-      ? `${selection.plane.icao} — ${selection.plane.callsign}`
-      : selection.plane.icao
-    : selection.airport.name;
+  const plane =
+    selection.kind === "plane" ? selection.plane : null;
 
-  let lat: number;
-  let lon: number;
-  let altitude: number = 0;
-  let speed: number = 0;
-  let heading: number = 0;
+  const title =
+    selection.kind === "plane"
+      ? selection.plane.callsign
+        ? `${selection.plane.icao} — ${selection.plane.callsign}`
+        : selection.plane.icao
+      : selection.airport.name;
 
-  if (selection.kind === "plane") {
-    const lastPoint =
-      selection.plane.routePoints[selection.plane.routePoints.length - 1];
+  const routePoints = plane?.routePoints ?? [];
 
-    lat = lastPoint.lat;
-    lon = lastPoint.lon;
-    altitude = lastPoint.altitude;
-    speed = lastPoint.speed;
-    heading = lastPoint.heading;
-  } else {
-    lat = selection.airport.lat;
-    lon = selection.airport.lon;
-  }
+  const pointIndex =
+    routePoints.length > 0
+      ? Math.min(
+          Math.max(selectedPointIndex, 0),
+          routePoints.length - 1,
+        )
+      : -1;
+
+  const currentPoint =
+    pointIndex >= 0 ? routePoints[pointIndex] : null;
+
+  const lat =
+    selection.kind === "plane"
+      ? currentPoint?.lat ?? "N/A"
+      : selection.airport.lat;
+
+  const lon =
+    selection.kind === "plane"
+      ? currentPoint?.lon ?? "N/A"
+      : selection.airport.lon;
 
   // Same as the Python app: nearest airport to the *clicked marker position*.
   // const nearby = findNearbyAirport(airports, lat, lon);
 
+  
   return (
     <aside className={panelClassName}>
+      {/* Panel header */}
       <div className="mb-2 flex items-center justify-between gap-2">
-        <div className="min-w-0 break-words text-[19px] font-bold">{title}</div>
+        <div className="min-w-0 break-words text-[19px] font-bold">
+          {title}
+        </div>
+
         {isPlane && (
           <button
             type="button"
@@ -106,47 +122,114 @@ export default function InfoPanel({
           </button>
         )}
       </div>
+
       <hr className="mb-3 border-t border-gray-300" />
+
+      {/* Trajectory navigation slider */}
+      {isPlane && currentPoint && (
+        <div className="mb-3 rounded-lg border border-gray-200 bg-white p-3">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wide text-gray-500">
+              Posição na trajetória
+            </span>
+
+            <span className="text-sm font-semibold text-blue-700 tabular-nums">
+              {pointIndex + 1} / {routePoints.length}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* Previous point */}
+            <button
+              type="button"
+              disabled={pointIndex === 0}
+              onClick={() =>
+                onSelectedPointIndexChange(pointIndex - 1)
+              }
+              className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-gray-200 text-gray-700 transition hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-30"
+              aria-label="Ponto anterior"
+              title="Ponto anterior"
+            >
+              <ChevronLeft className="size-5" />
+            </button>
+
+            {/* Slider */}
+            <input
+              type="range"
+              min={0}
+              max={routePoints.length - 1}
+              step={1}
+              value={pointIndex}
+              onChange={(event) =>
+                onSelectedPointIndexChange(Number(event.target.value))
+              }
+              className="h-2 min-w-0 flex-1 cursor-pointer accent-blue-600"
+              aria-label="Posição na trajetória"
+            />
+
+            {/* Next point */}
+            <button
+              type="button"
+              disabled={pointIndex === routePoints.length - 1}
+              onClick={() =>
+                onSelectedPointIndexChange(pointIndex + 1)
+              }
+              className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-gray-200 text-gray-700 transition hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-30"
+              aria-label="Próximo ponto"
+              title="Próximo ponto"
+            >
+              <ChevronRight className="size-5" />
+            </button>
+          </div>
+
+          <div className="mt-1 flex justify-between text-[11px] text-gray-400">
+            <span>Mais antigo</span>
+            <span>Mais recente</span>
+          </div>
+        </div>
+      )}
+
+      {/* Aircraft / airport information */}
       <div className="space-y-2">
         <DetailRow
           label="Latitude"
           value={lat}
           icon={<MapPin className="size-6" />}
         />
+
         <DetailRow
           label="Longitude"
           value={lon}
           icon={<MapPin className="size-6" />}
         />
-        {isPlane && (
+
+        {isPlane && currentPoint && (
           <>
             <DetailRow
               label="Data e hora"
-              value={formatTimestamp(selection.plane.time)}
+              value={formatTimestamp(currentPoint.timestamp)}
               icon={<Clock3 className="size-6" />}
             />
+
             <DetailRow
               label="Altitude"
-              value={altitude}
+              value={`${currentPoint.altitude.toLocaleString()} m`}
               icon={<MapPin className="size-6" />}
             />
+
             <DetailRow
               label="Speed"
-              value={speed}
+              value={`${currentPoint.speed.toFixed(1)} m/s`}
               icon={<MapPin className="size-6" />}
             />
+
             <DetailRow
               label="Heading"
-              value={heading}
+              value={`${currentPoint.heading.toFixed(1)}°`}
               icon={<MapPin className="size-6" />}
             />
           </>
         )}
-        {/* <DetailRow
-          label="Aeroporto de origem"
-          value={nearby ? nearby.name : "N/A"}
-          icon={<Plane className="size-6 rotate-45" />}
-        /> */}
       </div>
     </aside>
   );
