@@ -53,7 +53,7 @@ export default function App() {
     (plane: Plane, minZoom?: number) => {
       const last = plane.routePoints[plane.routePoints.length - 1];
       setSelection({ kind: "plane", plane });
-      requestFocus(last[0], last[1], minZoom);
+      requestFocus(last.lat, last.lon, minZoom);
     },
     [requestFocus],
   );

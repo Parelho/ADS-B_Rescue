@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
-import { Clock3, MapPin, Plane, X } from "lucide-react";
+import { Clock3, MapPin, X } from "lucide-react";
 import type { Airport, Selection } from "../types";
-import { findNearbyAirport } from "../lib/airports";
+// import { findNearbyAirport } from "../lib/airports";
 import { formatTimestamp } from "../lib/format";
 
 interface Props {
@@ -45,7 +45,7 @@ function DetailRow({
 
 export default function InfoPanel({
   selection,
-  airports,
+  // airports,
   refreshing,
   onClearSelection,
 }: Props) {
@@ -66,12 +66,29 @@ export default function InfoPanel({
       ? `${selection.plane.icao} — ${selection.plane.callsign}`
       : selection.plane.icao
     : selection.airport.name;
-  const [lat, lon] = isPlane
-    ? selection.plane.routePoints[selection.plane.routePoints.length - 1]
-    : [selection.airport.lat, selection.airport.lon];
+
+  let lat: number;
+  let lon: number;
+  let altitude: number = 0;
+  let speed: number = 0;
+  let heading: number = 0;
+
+  if (selection.kind === "plane") {
+    const lastPoint =
+      selection.plane.routePoints[selection.plane.routePoints.length - 1];
+
+    lat = lastPoint.lat;
+    lon = lastPoint.lon;
+    altitude = lastPoint.altitude;
+    speed = lastPoint.speed;
+    heading = lastPoint.heading;
+  } else {
+    lat = selection.airport.lat;
+    lon = selection.airport.lon;
+  }
 
   // Same as the Python app: nearest airport to the *clicked marker position*.
-  const nearby = findNearbyAirport(airports, lat, lon);
+  // const nearby = findNearbyAirport(airports, lat, lon);
 
   return (
     <aside className={panelClassName}>
@@ -102,17 +119,34 @@ export default function InfoPanel({
           icon={<MapPin className="size-6" />}
         />
         {isPlane && (
-          <DetailRow
-            label="Data e hora"
-            value={formatTimestamp(selection.plane.time)}
-            icon={<Clock3 className="size-6" />}
-          />
+          <>
+            <DetailRow
+              label="Data e hora"
+              value={formatTimestamp(selection.plane.time)}
+              icon={<Clock3 className="size-6" />}
+            />
+            <DetailRow
+              label="Altitude"
+              value={altitude}
+              icon={<MapPin className="size-6" />}
+            />
+            <DetailRow
+              label="Speed"
+              value={speed}
+              icon={<MapPin className="size-6" />}
+            />
+            <DetailRow
+              label="Heading"
+              value={heading}
+              icon={<MapPin className="size-6" />}
+            />
+          </>
         )}
-        <DetailRow
+        {/* <DetailRow
           label="Aeroporto de origem"
           value={nearby ? nearby.name : "N/A"}
           icon={<Plane className="size-6 rotate-45" />}
-        />
+        /> */}
       </div>
     </aside>
   );

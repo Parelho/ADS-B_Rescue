@@ -1,5 +1,5 @@
 import type { Plane, RawPlane } from "../types";
-import { getHeading, getHeadingToAveragePoint, makeCircle } from "./geo";
+import { makeCircle } from "./geo";
 import {
   dateToUnixSeconds,
   dateTimeToUnixSeconds,
@@ -20,19 +20,6 @@ export function getPlaneKey(plane: Pick<Plane, "icao" | "callsign">): string {
     normalizeIdentifier(plane.icao),
     normalizeIdentifier(plane.callsign),
   ]);
-}
-
-async function loadFallbackPlanes(): Promise<RawPlane[]> {
-  const path: string = env.VITE_PLANE_DATA_FILE || "/response.json";
-  try {
-    const res = await fetch(path);
-    if (!res.ok) return [];
-    const payload: unknown = await res.json();
-    return Array.isArray(payload) ? (payload as RawPlane[]) : [];
-  } catch (err) {
-    console.warn(`Unable to read fallback plane data from ${path}:`, err);
-    return [];
-  }
 }
 
 export function normalizePlanes(
@@ -67,12 +54,24 @@ export function normalizePlanes(
       });
 
       const route = trajectory.filter((pt) => pt.pred === false);
-      const routePoints = route.map(
-        (pt) => [pt.lat, pt.lon] as [number, number],
-      );
+      const routePoints = route.map((pt) => ({
+        lat: pt.lat,
+        lon: pt.lon,
+        altitude: pt.altitude,
+        speed: pt.speed,
+        heading: pt.heading,
+        timestamp: pt.timestamp,
+      }));
       const predPoints = trajectory
         .filter((pt) => pt.pred === true)
-        .map((pt) => [pt.lat, pt.lon] as [number, number]);
+        .map((pt) => ({
+          lat: pt.lat,
+          lon: pt.lon,
+          altitude: pt.altitude,
+          speed: pt.speed,
+          heading: pt.heading,
+          timestamp: pt.timestamp,
+        }));
 
       const last = routePoints[routePoints.length - 1];
 
@@ -85,12 +84,8 @@ export function normalizePlanes(
         routePoints,
         predPoints,
         searchArea: last
-          ? makeCircle(last[0], last[1], 0.08)
+          ? makeCircle(last.lat, last.lon, 0.08)
           : null,
-        heading:
-          last && predPoints.length > 0
-            ? getHeadingToAveragePoint(last, predPoints)
-            : getHeading(routePoints),
       };
     });
 }
@@ -117,7 +112,6 @@ export async function fetchRawPlanes(useBackup = false): Promise<RawPlane[]> {
   }
 
   const apiUrl: string | undefined = env.VITE_SUPABASE_URL;
-  if (!apiUrl) return loadFallbackPlanes();
 
   const headers: Record<string, string> = {};
   if (env.VITE_SUPABASE_API_KEY) headers["apikey"] = env.VITE_SUPABASE_API_KEY;
@@ -134,8 +128,8 @@ export async function fetchRawPlanes(useBackup = false): Promise<RawPlane[]> {
     const payload: unknown = await res.json();
     return Array.isArray(payload) ? (payload as RawPlane[]) : [];
   } catch (err) {
-    console.warn("Unable to fetch remote plane data, using fallback data:", err);
-    return loadFallbackPlanes();
+    console.warn("Unable to fetch remote plane data", err);
+    return [];
   }
 }
 

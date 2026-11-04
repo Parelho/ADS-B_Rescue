@@ -1,11 +1,16 @@
 export type LatLon = [number, number];
 
-/** One point of a trajectory as returned by Supabase `/rest/v1/trajectory`. */
-export interface RawTrajectoryPoint {
+export interface RoutePoint {
   lat: number;
   lon: number;
-  pred?: boolean;
-  timestamp?: number | string | null;
+  altitude: number;
+  speed: number;
+  heading: number;
+  timestamp: number;
+}
+
+export interface RawTrajectoryPoint extends RoutePoint {
+  pred: boolean;
 }
 
 export interface RawPlane {
@@ -14,15 +19,13 @@ export interface RawPlane {
   trajectory?: RawTrajectoryPoint[] | null;
 }
 
-/** A plane after normalisation (equivalent to `plane_data` in map_window.py). */
 export interface Plane {
   icao: string;
   callsign: string;
   time: number | string | null;
-  routePoints: LatLon[];
-  predPoints: LatLon[];
+  routePoints: RoutePoint[];
+  predPoints: RoutePoint[];
   searchArea: LatLon[] | null;
-  heading: number;
 }
 
 export interface Airport {

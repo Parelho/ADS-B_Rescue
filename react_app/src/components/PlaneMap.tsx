@@ -10,7 +10,7 @@ import {
   useMap,
   useMapEvents,
 } from "react-leaflet";
-import type { Airport, MapLayerVisibility, Plane, Selection } from "../types";
+import type { LatLon, RoutePoint, Airport, MapLayerVisibility, Plane, Selection } from "../types";
 import { findNearbyAirport } from "../lib/airports";
 import { airportIcon, planeIcon } from "./icons";
 import { getPlaneKey } from "../lib/planes";
@@ -99,6 +99,10 @@ interface Props {
   onClearSelection: () => void;
 }
 
+function toLatLon(points: RoutePoint[]): LatLon[] {
+  return points.map((point) => [point.lat, point.lon]);
+}
+
 export default function PlaneMap({
   planes,
   airports,
@@ -118,7 +122,7 @@ export default function PlaneMap({
   const originAirports = useMemo(() => {
     const seen = new Map<string, Airport>();
     for (const p of plottable) {
-      const [lat, lon] = p.routePoints[0];
+      const { lat, lon } = p.routePoints[0];
       const a = findNearbyAirport(airports, lat, lon);
       if (a) seen.set(a.id, a);
     }
@@ -154,9 +158,9 @@ export default function PlaneMap({
             return (
               <Marker
                 key={`plane-${getPlaneKey(p)}`}
-                position={last}
+                position={[last.lat, last.lon]}
                 icon={planeIcon(
-                  p.heading,
+                  last.heading,
                   selectedPlane !== null &&
                     getPlaneKey(selectedPlane) !== getPlaneKey(p),
                 )}
@@ -182,7 +186,7 @@ export default function PlaneMap({
               <Fragment key={`route-${getPlaneKey(p)}`}>
                 {layerVisibility.traveledRoute && (
                   <Polyline
-                    positions={p.routePoints}
+                    positions={toLatLon(p.routePoints)}
                     interactive={false}
                     pathOptions={{
                       color: "blue",
@@ -193,7 +197,7 @@ export default function PlaneMap({
                 )}
                 {layerVisibility.predictedRoute && p.predPoints.length > 0 && (
                   <Polyline
-                    positions={p.predPoints}
+                    positions={toLatLon(p.predPoints)}
                     interactive={false}
                     pathOptions={{
                       color: "#6b7280",
@@ -213,14 +217,14 @@ export default function PlaneMap({
         <>
           {layerVisibility.traveledRoute && (
             <Polyline
-              positions={selectedPlane.routePoints}
+              positions={toLatLon(selectedPlane.routePoints)}
               pathOptions={{ color: "blue", weight: 5, opacity: 0.8 }}
             />
           )}
           {layerVisibility.predictedRoute &&
             selectedPlane.predPoints.length > 0 && (
               <Polyline
-                positions={selectedPlane.predPoints}
+                positions={toLatLon(selectedPlane.predPoints)}
                 pathOptions={{
                   color: "#6b7280",
                   weight: 3,
