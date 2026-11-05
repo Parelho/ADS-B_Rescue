@@ -193,16 +193,16 @@ export default function InfoPanel({
       <div className="space-y-2">
         <DetailRow
           label="Latitude"
-          value={lat}
+          value={typeof lat === "number" ? lat.toFixed(2) : lat}
           icon={<MapPin className="size-6" />}
         />
 
         <DetailRow
           label="Longitude"
-          value={lon}
+          value={typeof lon === "number" ? lon.toFixed(2) : lon}
           icon={<MapPin className="size-6" />}
         />
-
+        
         {isPlane && currentPoint && (
           <>
             <DetailRow
@@ -213,7 +213,7 @@ export default function InfoPanel({
 
             <DetailRow
               label="Altitude"
-              value={`${currentPoint.altitude.toLocaleString()} m`}
+              value={`${currentPoint.altitude.toFixed(0).toLocaleString()} m`}
               icon={<MapPin className="size-6" />}
             />
 
