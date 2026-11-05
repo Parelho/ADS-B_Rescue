@@ -12,7 +12,7 @@ interface CsvRow {
 }
 
 /** Loads airports.csv (OurAirports format) keeping only real airports. */
-export async function loadAirports(url = "/airports.csv"): Promise<Airport[]> {
+export async function loadAirports(url = `${import.meta.env.BASE_URL}airports.csv`): Promise<Airport[]> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const text = await res.text();

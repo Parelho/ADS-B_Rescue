@@ -4,5 +4,4 @@ dist
 .env.local
 package-lock.json
 tsconfig*
-vite.config.ts
 response.json

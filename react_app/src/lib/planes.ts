@@ -94,7 +94,7 @@ export function normalizePlanes(
 export async function fetchRawPlanes(useBackup = false): Promise<RawPlane[]> {
   if (useBackup) {
     try {
-      const res = await fetch("/trajectory_backup.csv");
+      const res = await fetch(`${import.meta.env.BASE_URL}trajectory_backup.csv`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const csvText = await res.text();
       
