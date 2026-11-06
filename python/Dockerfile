@@ -10,4 +10,10 @@ COPY python/ .
 
 COPY data/ ./data/
 
-CMD ["python", "-u", "decoder.py"]
+# Folder where the generated PNG is written (mount a volume here to read it from the host)
+RUN mkdir -p /app/output
+
+ENV PLOT_INTERVAL_SECONDS=300 \
+    PLOT_OUTPUT=/app/output/latest_trajectory.png
+
+CMD ["bash", "start.sh"]
