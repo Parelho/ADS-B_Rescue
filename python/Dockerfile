@@ -8,4 +8,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY python/ .
 
-CMD ["python", "-u", "main.py"]
+COPY data/ ./data/
+
+CMD ["python", "-u", "decoder.py"]
