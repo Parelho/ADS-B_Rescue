@@ -193,39 +193,51 @@ export default function InfoPanel({
       <div className="space-y-2">
         <DetailRow
           label="Latitude"
-          value={typeof lat === "number" ? lat.toFixed(2) : lat}
+          value={lat != null
+            ? (typeof lat === "number" ? lat.toFixed(2) : lat)
+            : "null"}
           icon={<MapPin className="size-6" />}
         />
 
         <DetailRow
           label="Longitude"
-          value={typeof lon === "number" ? lon.toFixed(2) : lon}
+          value={lon != null
+            ? (typeof lon === "number" ? lon.toFixed(2) : lon)
+            : "null"}
           icon={<MapPin className="size-6" />}
         />
-        
+
         {isPlane && currentPoint && (
           <>
             <DetailRow
               label="Data e hora"
-              value={formatTimestamp(currentPoint.timestamp)}
+              value={currentPoint.timestamp != null
+                ? formatTimestamp(currentPoint.timestamp)
+                : "null"}
               icon={<Clock3 className="size-6" />}
             />
 
             <DetailRow
               label="Altitude"
-              value={`${currentPoint.altitude.toFixed(0).toLocaleString()} m`}
+              value={currentPoint.altitude != null
+                ? `${currentPoint.altitude.toFixed(0)} m`
+                : "null"}
               icon={<MapPin className="size-6" />}
             />
 
             <DetailRow
               label="Speed"
-              value={`${currentPoint.speed.toFixed(1)} m/s`}
+              value={currentPoint.speed != null
+                ? `${currentPoint.speed.toFixed(1)} m/s`
+                : "null"}
               icon={<MapPin className="size-6" />}
             />
 
             <DetailRow
               label="Heading"
-              value={`${currentPoint.heading.toFixed(1)}°`}
+              value={currentPoint.heading != null
+                ? `${currentPoint.heading.toFixed(1)}°`
+                : "null"}
               icon={<MapPin className="size-6" />}
             />
           </>
