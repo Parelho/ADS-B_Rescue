@@ -34,6 +34,7 @@ EARTH_RADIUS_METERS = 6_371_000.0
 DEFAULT_BACKUP_INPUT = "adsb_backup.csv"
 DEFAULT_BACKUP_OUTPUT = "./react_app/public/trajectory_backup.csv"
 
+
 def fetch_all_rows(table_name):
     all_data = []
     page_size = 1000
@@ -43,7 +44,6 @@ def fetch_all_rows(table_name):
         response = (
             supabase.table(table_name)
             .select("*")
-            .gte("timestamp", int(time.time()) - (24 * 60 * 60))
             .eq("used", False)
             .range(start, start + page_size - 1)
             .execute()
@@ -59,28 +59,19 @@ def fetch_all_rows(table_name):
     return all_data
 
 
-def fetch_all_table_rows(table_name, get_timestamp = True):
+def fetch_all_table_rows(table_name):
     """Fetch every row from a table, with pagination (without filtering by used)."""
     all_data = []
     page_size = 1000
     start = 0
 
     while True:
-        if get_timestamp:
-            response = (
-                supabase.table(table_name)
-                .select("*")
-                .gte("timestamp", int(time.time()) - (24 * 60 * 60))
-                .range(start, start + page_size - 1)
-                .execute()
-            )
-        else:
-            response = (
-                supabase.table(table_name)
-                .select("*")
-                .range(start, start + page_size - 1)
-                .execute()
-            )
+        response = (
+            supabase.table(table_name)
+            .select("*")
+            .range(start, start + page_size - 1)
+            .execute()
+        )
         data = response.data or []
         if not data:
             break
@@ -497,7 +488,7 @@ def filter_incomplete_local_trajectories(trajectory_rows, stage="CSV export"):
 
 def predict_and_store_trajectories(model, scaler):
     """Forecast trajectories and persist matching predicted position/velocity rows."""
-    trajectory_rows = fetch_all_table_rows("trajectory", get_timestamp=False)
+    trajectory_rows = fetch_all_table_rows("trajectory")
     velocity_rows = fetch_all_table_rows("velocity_data")
     velocity_index, predicted_velocity_timestamps = build_velocity_index(velocity_rows)
 
@@ -607,7 +598,7 @@ def predict_and_store_trajectories(model, scaler):
 
 def enrich_database_trajectories_with_velocity():
     """Persist speed/heading in each trajectory JSON after the SQL rebuild."""
-    trajectory_rows = fetch_all_table_rows("trajectory", get_timestamp=False)
+    trajectory_rows = fetch_all_table_rows("trajectory")
     velocity_rows = fetch_all_table_rows("velocity_data")
     velocity_index, _ = build_velocity_index(velocity_rows)
     updated_count = 0
