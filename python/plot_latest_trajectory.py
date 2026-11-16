@@ -10,7 +10,7 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import matplotlib
@@ -32,8 +32,17 @@ TILE_URL = (
 )
 TRAVELED_COLOR, TRAVELED_WEIGHT, TRAVELED_OPACITY = "blue", 5, 0.8
 PRED_COLOR, PRED_WEIGHT, PRED_OPACITY, PRED_DASH = "#6b7280", 3, 0.9, (6, 8)
-AREA_COLOR, AREA_FILL_OPACITY, AREA_WEIGHT = "#3b82f6", 0.15, 2
-AREA_RADIUS_DEG = 0.08
+# Keep the same theoretical 15:1 glide footprint as the React application.
+AREA_COLOR, AREA_FILL_COLOR, AREA_FILL_OPACITY, AREA_WEIGHT = "#2563eb", "#60a5fa", 0.12, 2
+GLIDE_RATIO = 15.0
+FEET_TO_METERS = 0.3048
+GLIDE_SPEED_FACTOR = 0.75
+MIN_GLIDE_AIRSPEED_MPS = 80.0
+MAX_GLIDE_AIRSPEED_MPS = 220.0
+TERRAIN_ELEVATION_M = 0.0     # Assumed terrain elevation above mean sea level
+WIND_EAST_MPS = 0.0           # Nominal no-wind scenario
+WIND_NORTH_MPS = 0.0
+GMT_MINUS_THREE = timezone(timedelta(hours=-3))
 PLANE_COLOR = "#dc2626"
 AIRPORT_TYPES = {"small_airport", "medium_airport", "large_airport"}
 
@@ -46,16 +55,138 @@ SUPABASE_PAGE_SIZE = 1000
 # --------------------------------------------------------------------------
 # Geometry helpers
 # --------------------------------------------------------------------------
-def make_circle(lat: float, lon: float, radius_deg: float = AREA_RADIUS_DEG,
-                points: int = 72) -> list[tuple[float, float]]:
-    """Port of makeCircle() in lib/geo.ts. Returns [(lat, lon), ...]."""
-    coords = []
-    cos_lat = max(math.cos(math.radians(lat)), 1e-6)
-    for i in range(points + 1):
-        a = 2 * math.pi * i / points
-        coords.append((lat + radius_deg * math.sin(a),
-                       lon + radius_deg * math.cos(a) / cos_lat))
-    return coords
+# Ellipsoidal parameters of WGS84, consistent with src/lib/geo.ts.
+WGS84_A = 6_378_137.0
+WGS84_F = 1 / 298.257223563
+WGS84_B = WGS84_A * (1 - WGS84_F)
+EARTH_MEAN_RADIUS_M = 6_371_008.8
+
+
+def geodesic_forward(lat: float, lon: float, bearing_deg: float,
+                     distance_m: float) -> tuple[float, float]:
+    """WGS84 direct geodesic, using Vincenty's method (no extra dependencies)."""
+    if not all(map(math.isfinite, (lat, lon, bearing_deg, distance_m))) or distance_m < 0:
+        raise ValueError("Invalid geodesic coordinates or distance")
+    if distance_m == 0:
+        return lat, lon
+
+    alpha1 = math.radians(bearing_deg)
+    phi1 = math.radians(lat)
+    tan_u1 = (1 - WGS84_F) * math.tan(phi1)
+    cos_u1 = 1 / math.sqrt(1 + tan_u1 * tan_u1)
+    sin_u1 = tan_u1 * cos_u1
+    sin_alpha1, cos_alpha1 = math.sin(alpha1), math.cos(alpha1)
+    sigma1 = math.atan2(tan_u1, cos_alpha1)
+    sin_alpha = cos_u1 * sin_alpha1
+    cos_sq_alpha = 1 - sin_alpha * sin_alpha
+    u_sq = cos_sq_alpha * (WGS84_A ** 2 - WGS84_B ** 2) / WGS84_B ** 2
+    A = 1 + (u_sq / 16384) * (4096 + u_sq * (-768 + u_sq * (320 - 175 * u_sq)))
+    B = (u_sq / 1024) * (256 + u_sq * (-128 + u_sq * (74 - 47 * u_sq)))
+
+    sigma = distance_m / (WGS84_B * A)
+    converged = False
+    for _ in range(100):
+        cos2_sigma_m = math.cos(2 * sigma1 + sigma)
+        sin_sigma, cos_sigma = math.sin(sigma), math.cos(sigma)
+        delta_sigma = B * sin_sigma * (cos2_sigma_m + (B / 4) * (
+            cos_sigma * (-1 + 2 * cos2_sigma_m ** 2)
+            - (B / 6) * cos2_sigma_m * (-3 + 4 * sin_sigma ** 2)
+            * (-3 + 4 * cos2_sigma_m ** 2)))
+        next_sigma = distance_m / (WGS84_B * A) + delta_sigma
+        if abs(next_sigma - sigma) < 1e-12:
+            sigma = next_sigma
+            converged = True
+            break
+        sigma = next_sigma
+
+    if not converged:
+        # A safe spherical fallback for extreme inputs (not expected in aviation glides).
+        delta = distance_m / EARTH_MEAN_RADIUS_M
+        phi2 = math.asin(math.sin(phi1) * math.cos(delta) +
+                         math.cos(phi1) * math.sin(delta) * cos_alpha1)
+        lambda2 = math.radians(lon) + math.atan2(
+            sin_alpha1 * math.sin(delta) * math.cos(phi1),
+            math.cos(delta) - math.sin(phi1) * math.sin(phi2))
+        return math.degrees(phi2), ((math.degrees(lambda2) + 540) % 360) - 180
+
+    sin_sigma, cos_sigma = math.sin(sigma), math.cos(sigma)
+    cos2_sigma_m = math.cos(2 * sigma1 + sigma)
+    temp = sin_u1 * sin_sigma - cos_u1 * cos_sigma * cos_alpha1
+    phi2 = math.atan2(
+        sin_u1 * cos_sigma + cos_u1 * sin_sigma * cos_alpha1,
+        (1 - WGS84_F) * math.sqrt(sin_alpha ** 2 + temp ** 2))
+    lam = math.atan2(
+        sin_sigma * sin_alpha1,
+        cos_u1 * cos_sigma - sin_u1 * sin_sigma * cos_alpha1)
+    C = (WGS84_F / 16) * cos_sq_alpha * (4 + WGS84_F * (4 - 3 * cos_sq_alpha))
+    L = lam - (1 - C) * WGS84_F * sin_alpha * (
+        sigma + C * sin_sigma * (cos2_sigma_m + C * cos_sigma *
+                                  (-1 + 2 * cos2_sigma_m ** 2)))
+    return math.degrees(phi2), ((lon + math.degrees(L) + 540) % 360) - 180
+
+
+def geodesic_circle(lat: float, lon: float, radius_m: float,
+                    points: int = 144) -> list[tuple[float, float]]:
+    """Returns a WGS84 reach envelope as [(latitude, longitude), ...]."""
+    if not math.isfinite(radius_m) or radius_m <= 0:
+        return []
+    return [geodesic_forward(lat, lon, 360 * i / points, radius_m)
+            for i in range(points)]
+
+
+def _finite_float(value) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def calculate_glide_estimate(point: dict) -> dict | None:
+    """Reproduce the React 15:1 ideal glide calculation for a raw Supabase/CSV point.
+
+    Raw `altitude` is in FEET (geometric altitude above sea level) and is
+    converted exactly once here. `speed` is assumed to be in m/s, as in React.
+    Terrain elevation = 0 m and no wind: the footprint is centered on the point.
+    No 45-degree sector is included; this is NOT an impact probability region.
+    """
+    lat = _finite_float(point.get("lat"))
+    lon = _finite_float(point.get("lon"))
+    altitude_ft = _finite_float(point.get("altitude"))
+    speed = _finite_float(point.get("speed"))
+    heading = _finite_float(point.get("heading"))
+    if any(value is None for value in (lat, lon, altitude_ft, speed, heading)):
+        return None
+    if not (-89.9 <= lat <= 89.9 and -180 <= lon <= 180) or speed <= 0:
+        return None
+
+    altitude_m = altitude_ft * FEET_TO_METERS
+    height_above_terrain_m = max(0.0, altitude_m - TERRAIN_ELEVATION_M)
+    if height_above_terrain_m == 0:
+        return None
+
+    airspeed_proxy_mps = min(MAX_GLIDE_AIRSPEED_MPS,
+                             max(MIN_GLIDE_AIRSPEED_MPS, speed * GLIDE_SPEED_FACTOR))
+    reach_m = height_above_terrain_m * GLIDE_RATIO
+    glide_time_s = reach_m / airspeed_proxy_mps
+
+    # React models wind as zero. Retain the nominal drift calculation to match it.
+    drift_east_m = WIND_EAST_MPS * glide_time_s
+    drift_north_m = WIND_NORTH_MPS * glide_time_s
+    drift_m = math.hypot(drift_east_m, drift_north_m)
+    drift_bearing = (math.degrees(math.atan2(drift_east_m, drift_north_m)) + 360) % 360
+    center_lat, center_lon = geodesic_forward(lat, lon, drift_bearing, drift_m)
+
+    return {
+        "circle": geodesic_circle(center_lat, center_lon, reach_m),
+        "reach_km": reach_m / 1_000,
+        "glide_time_min": glide_time_s / 60,
+        "area_km2": math.pi * (reach_m / 1_000) ** 2,
+        "altitude_m": altitude_m,
+        "height_above_terrain_m": height_above_terrain_m,
+    }
 
 
 def merc(lat, lon):
@@ -117,13 +248,13 @@ def timestamp_to_seconds(timestamp) -> float | None:
 
 
 def format_unix_timestamp(timestamp) -> str:
-    """Format a Unix timestamp as HH:MM DD/MM/YYYY (UTC, 24-hour clock)."""
+    """Format a Unix timestamp as HH:MM DD/MM/YYYY (GMT-3, 24-hour clock)."""
     seconds = timestamp_to_seconds(timestamp)
     if seconds is None:
         return "Timestamp unavailable"
 
     try:
-        return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%H:%M %d/%m/%Y")
+        return datetime.fromtimestamp(seconds, tz=GMT_MINUS_THREE).strftime("%H:%M %d/%m/%Y")
     except (OverflowError, OSError, ValueError):
         return "Timestamp unavailable"
 
@@ -184,7 +315,7 @@ def find_latest_trajectory(rows: list[dict]) -> dict:
     print(
         f"latest point found after checking {len(rows)} trajectories and "
         f"{valid_points} timestamped points: "
-        f"{format_unix_timestamp(latest_seconds)} UTC "
+        f"{format_unix_timestamp(latest_seconds)} GMT-3 "
         f"(trajectory id={latest_row.get('id')})"
     )
     return latest_row
@@ -424,9 +555,19 @@ def render(row: dict, out_path: str, width: int, height: int, scale: float,
     last_traveled = route[-1]
     all_points = route + predicted
     latest_point = max(all_points, key=lambda point: timestamp_to_seconds(point["timestamp"]))
-    timestamp_label = format_unix_timestamp(latest_point["timestamp"])
+    timestamp_label = format_unix_timestamp(latest_point["timestamp"]) + " GMT-3"
     icao_callsign_label = format_icao_callsign(row)
-    area = make_circle(last_traveled["lat"], last_traveled["lon"], AREA_RADIUS_DEG)
+    # Same point as the red aircraft marker; no effect from future predicted points.
+    glide = calculate_glide_estimate(last_traveled)
+    area = glide["circle"] if glide is not None else []
+    if glide is None:
+        print("warning: missing/invalid altitude, speed or heading at the last real "
+              "point; no glide area will be drawn", file=sys.stderr)
+    else:
+        print(f"15:1 glide reach: {glide['reach_km']:.1f} km; "
+              f"theoretical footprint: {glide['area_km2']:.0f} km²; "
+              f"flight time: {glide['glide_time_min']:.1f} min "
+              "(terrain=0 m, wind=0)")
 
     # ---- everything in mercator meters
     route_x, route_y = merc(
@@ -440,7 +581,11 @@ def render(row: dict, out_path: str, width: int, height: int, scale: float,
         )
     else:
         predicted_x, predicted_y = np.array([]), np.array([])
-    area_x, area_y = merc([point[0] for point in area], [point[1] for point in area])
+    if area:
+        area_x, area_y = merc([point[0] for point in area],
+                              [point[1] for point in area])
+    else:
+        area_x, area_y = np.array([]), np.array([])
 
     origin = None
     if airports_csv:
@@ -452,8 +597,9 @@ def render(row: dict, out_path: str, width: int, height: int, scale: float,
     all_y = np.concatenate([route_y, predicted_y, area_y])
     center_x = (all_x.min() + all_x.max()) / 2
     center_y = (all_y.min() + all_y.max()) / 2
-    map_width = (all_x.max() - all_x.min()) * (1 + 2 * pad)
-    map_height = (all_y.max() - all_y.min()) * (1 + 2 * pad)
+    # Avoid zero/near-zero extent for a single-point route without a valid altitude.
+    map_width = max(1_000.0, (all_x.max() - all_x.min()) * (1 + 2 * pad))
+    map_height = max(1_000.0, (all_y.max() - all_y.min()) * (1 + 2 * pad))
     aspect = width / height
     if map_width / map_height < aspect:
         map_width = map_height * aspect
@@ -484,16 +630,17 @@ def render(row: dict, out_path: str, width: int, height: int, scale: float,
 
     pt = 0.72 * scale  # CSS px -> points at our render scale
 
-    # search area (drawn first, like the app's polygon sits under the lines)
-    area_rgb = matplotlib.colors.to_rgb(AREA_COLOR)
-    ax.add_patch(Polygon(
-        np.column_stack([area_x, area_y]),
-        closed=True,
-        facecolor=(*area_rgb, AREA_FILL_OPACITY),
-        edgecolor=(*area_rgb, 1.0),
-        linewidth=AREA_WEIGHT * pt,
-        zorder=2,
-    ))
+    # Nominal geodesic 15:1 footprint, without the old illustrative +/-45° sector.
+    if area:
+        ax.add_patch(Polygon(
+            np.column_stack([area_x, area_y]),
+            closed=True,
+            facecolor=matplotlib.colors.to_rgba(AREA_FILL_COLOR, AREA_FILL_OPACITY),
+            edgecolor=AREA_COLOR,
+            linewidth=AREA_WEIGHT * pt,
+            linestyle=(0, (8, 5)),
+            zorder=2,
+        ))
 
     # predicted route (dashed gray)
     if len(predicted) > 0:

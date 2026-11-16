@@ -22,7 +22,7 @@ from supabase import create_client, Client
 
 # These settings follow the prediction notebook. Predictions are generated at
 # 10-second intervals and extend N_PREDICTED_STEPS beyond the latest real position.
-N_PREDICTED_STEPS = 1
+N_PREDICTED_STEPS = 10
 STEP_SECONDS = 10
 MAX_TRAINING_SAMPLES = 1_000_000
 
