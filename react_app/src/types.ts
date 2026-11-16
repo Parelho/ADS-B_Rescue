@@ -3,13 +3,22 @@ export type LatLon = [number, number];
 export interface RoutePoint {
   lat: number;
   lon: number;
+  /** Geometric altitude, metres (converted once from feet on ingestion). */
   altitude: number;
+  /** Assumed to be metres per second as supplied by the source. */
   speed: number;
   heading: number;
   timestamp: number;
 }
 
-export interface RawTrajectoryPoint extends RoutePoint {
+/** Record received from Supabase or backup CSV; altitude is in FEET. */
+export interface RawTrajectoryPoint {
+  lat: number;
+  lon: number;
+  altitude: number;
+  speed: number;
+  heading: number;
+  timestamp: number;
   pred: boolean;
 }
 
@@ -25,7 +34,6 @@ export interface Plane {
   time: number | string | null;
   routePoints: RoutePoint[];
   predPoints: RoutePoint[];
-  searchArea: LatLon[] | null;
 }
 
 export interface Airport {

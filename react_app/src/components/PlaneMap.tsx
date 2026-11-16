@@ -14,6 +14,7 @@ import type { LatLon, RoutePoint, Airport, MapLayerVisibility, Plane, Selection 
 import { findNearbyAirport } from "../lib/airports";
 import { airportIcon, planeIcon } from "./icons";
 import { getPlaneKey } from "../lib/planes";
+import { calculateGlideEstimate, GLIDE_RATIO } from "../lib/glide";
 
 export interface FocusRequest {
   lat: number;
@@ -132,6 +133,14 @@ export default function PlaneMap({
   }, [plottable, airports]);
 
   const selectedPlane = selection?.kind === "plane" ? selection.plane : null;
+  const selectedPoint = selectedPlane?.routePoints[
+    Math.min(Math.max(selectedPointIndex, 0), selectedPlane.routePoints.length - 1)
+  ];
+  // Recompute the reach envelope whenever the slider moves to a new point.
+  const glide = useMemo(
+    () => selectedPoint ? calculateGlideEstimate(selectedPoint) : null,
+    [selectedPoint],
+  );
 
   return (
     <MapContainer
@@ -248,16 +257,24 @@ export default function PlaneMap({
                 }}
               />
             )}
-          {layerVisibility.searchAreas && selectedPlane.searchArea && (
+          {layerVisibility.searchAreas && glide && (
+            // Ideal 15:1 glide reach, assuming sea-level terrain and no wind.
             <Polygon
-              positions={selectedPlane.searchArea}
+              positions={glide.circle}
               pathOptions={{
-                color: "#3b82f6",
-                fillColor: "#3b82f6",
-                fillOpacity: 0.15,
+                color: "#2563eb",
+                fillColor: "#60a5fa",
+                fillOpacity: 0.12,
                 weight: 2,
+                dashArray: "8 5",
               }}
-            />
+            >
+              <Tooltip sticky>
+                Alcance ideal de planeio ({GLIDE_RATIO}:1): {glide.airRangeKm.toFixed(1)} km
+                <br />
+                Área aproximada: {glide.circularAreaKm2.toFixed(0)} km²
+              </Tooltip>
+            </Polygon>
           )}
         </>
       )}

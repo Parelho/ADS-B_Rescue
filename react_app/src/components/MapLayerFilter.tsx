@@ -12,7 +12,7 @@ const LAYERS: { key: keyof MapLayerVisibility; label: string }[] = [
   { key: "airports", label: "Aeroportos" },
   { key: "predictedRoute", label: "Trajeto previsto" },
   { key: "traveledRoute", label: "Trajeto percorrido" },
-  { key: "searchAreas", label: "Áreas de busca" },
+  { key: "searchAreas", label: "Área de busca: planeio 15:1" },
   { key: "allRoutes", label: "Todos os trajetos" },
 ];
 

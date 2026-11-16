@@ -1,5 +1,4 @@
-import type { Plane, RawPlane } from "../types";
-import { makeCircle } from "./geo";
+import type { Plane, RawPlane, RawTrajectoryPoint, RoutePoint } from "../types";
 import {
   dateToUnixSeconds,
   dateTimeToUnixSeconds,
@@ -22,6 +21,42 @@ export function getPlaneKey(plane: Pick<Plane, "icao" | "callsign">): string {
   ]);
 }
 
+// Both the Supabase JSON and backup CSV pass through this SAME normalization.
+// Raw altitude is in FEET; the rest of the app receives metres only.
+export const FEET_TO_METERS = 0.3048;
+
+function finiteNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function normalizeTrajectoryPoint(raw: RawTrajectoryPoint): RoutePoint | null {
+  const lat = finiteNumber(raw.lat);
+  const lon = finiteNumber(raw.lon);
+  const altitudeFt = finiteNumber(raw.altitude);
+  const speed = finiteNumber(raw.speed);
+  const heading = finiteNumber(raw.heading);
+  const rawTimestamp = finiteNumber(raw.timestamp);
+
+  // Reject incomplete positions rather than allowing null to become 0 m.
+  if (
+    lat === null || lon === null || altitudeFt === null ||
+    speed === null || heading === null || rawTimestamp === null ||
+    lat < -90 || lat > 90 || lon < -180 || lon > 180
+  ) return null;
+
+  return {
+    lat,
+    lon,
+    altitude: altitudeFt * FEET_TO_METERS, // once, at ingestion
+    speed,
+    heading,
+    // Support the two timestamp units seen in trajectory data.
+    timestamp: rawTimestamp >= 1e12 ? rawTimestamp / 1_000 : rawTimestamp,
+  };
+}
+
 export function normalizePlanes(
   raw: RawPlane[],
   startDate?: string,
@@ -40,54 +75,30 @@ export function normalizePlanes(
       : dateAfterToUnixSeconds(endDate)
     : undefined;
 
-  return raw
-    .map((p) => {
-      const trajectory = (p.trajectory ?? []).filter((t) => {
-        if (typeof t.timestamp !== "number") return false;
+  return raw.map((plane) => {
+    const points = (Array.isArray(plane.trajectory) ? plane.trajectory : [])
+      .map((rawPoint) => ({
+        point: normalizeTrajectoryPoint(rawPoint),
+        predicted: rawPoint.pred === true,
+      }))
+      .filter((item): item is { point: RoutePoint; predicted: boolean } =>
+        item.point !== null &&
+        (startTimestamp === undefined || item.point.timestamp >= startTimestamp) &&
+        (endTimestamp === undefined || item.point.timestamp < endTimestamp),
+      )
+      .sort((a, b) => a.point.timestamp - b.point.timestamp);
 
-        return (
-          (startTimestamp === undefined ||
-            t.timestamp >= startTimestamp) &&
-          (endTimestamp === undefined ||
-            t.timestamp < endTimestamp)
-        );
-      });
+    const routePoints = points.filter((item) => !item.predicted).map((item) => item.point);
+    const predPoints = points.filter((item) => item.predicted).map((item) => item.point);
 
-      const route = trajectory.filter((pt) => pt.pred === false);
-      const routePoints = route.map((pt) => ({
-        lat: pt.lat,
-        lon: pt.lon,
-        altitude: pt.altitude,
-        speed: pt.speed,
-        heading: pt.heading,
-        timestamp: pt.timestamp,
-      }));
-      const predPoints = trajectory
-        .filter((pt) => pt.pred === true)
-        .map((pt) => ({
-          lat: pt.lat,
-          lon: pt.lon,
-          altitude: pt.altitude,
-          speed: pt.speed,
-          heading: pt.heading,
-          timestamp: pt.timestamp,
-        }));
-
-      const last = routePoints[routePoints.length - 1];
-
-      return {
-        icao: normalizeIdentifier(p.icao),
-        callsign: normalizeIdentifier(p.callsign),
-        time: route.length
-          ? (route[route.length - 1].timestamp ?? null)
-          : null,
-        routePoints,
-        predPoints,
-        searchArea: last
-          ? makeCircle(last.lat, last.lon, 0.08)
-          : null,
-      };
-    });
+    return {
+      icao: normalizeIdentifier(plane.icao),
+      callsign: normalizeIdentifier(plane.callsign),
+      time: routePoints.at(-1)?.timestamp ?? null,
+      routePoints,
+      predPoints,
+    };
+  });
 }
 
 // Add a parameter or check for loading from the local CSV backup
