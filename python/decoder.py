@@ -1,36 +1,44 @@
 import argparse
 import csv
-import math
-import gc
 import glob
 import json
+import math
 import os
 import re
 import time
-from bisect import bisect_left
+from bisect import bisect_right
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
 import pyModeS as pms
 from dotenv import load_dotenv
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import Ridge
+from sklearn.model_selection import GroupShuffleSplit
 from sklearn.preprocessing import StandardScaler
 from supabase import create_client, Client
 
 
-# These settings follow the prediction notebook. Predictions are generated at
-# 10-second intervals and extend N_PREDICTED_STEPS beyond the latest real position.
+# The notebook trains a one-step model. The decoder rolls it forward to
+# preserve the existing forecast horizon.
 N_PREDICTED_STEPS = 10
 STEP_SECONDS = 10
-MAX_TRAINING_SAMPLES = 1_000_000
+RIDGE_ALPHA = 100_000.0  # BEST_ALPHA from the notebook's validation run
+MAX_GROUND_SPEED_MPS = 420.0
+MAX_ABS_VERTICAL_RATE_MPS = 100.0
+MAX_POSITION_AGE_SECONDS = 20.0
+MAX_HISTORY_INTERPOLATION_GAP_SECONDS = 2 * STEP_SECONDS
+RIDGE_STATE_COLUMNS = ("lat", "lon", "velocity", "heading", "baroaltitude", "vertrate")
 
 # A position only receives velocity metadata when a same-flight velocity sample
 # is within this many seconds. Increase this after testing if needed.
 MAX_VELOCITY_TIME_DIFF_SECONDS = 60
 KNOTS_PER_METER_PER_SECOND = 1.9438444924406
-EARTH_RADIUS_METERS = 6_371_000.0
+METERS_PER_FOOT = 0.3048
+MPS_PER_FOOT_PER_MINUTE = METERS_PER_FOOT / 60.0
+EARTH_RADIUS_METERS = 6_371_008.8
 DEFAULT_BACKUP_INPUT = "adsb_backup.csv"
 DEFAULT_BACKUP_OUTPUT = "./react_app/public/trajectory_backup.csv"
 
@@ -84,7 +92,7 @@ def fetch_all_table_rows(table_name):
 
 
 def _read_training_csv(path):
-    """Read only columns required by the notebook's trajectory model."""
+    """Load the notebook's OpenSky fields in metres, m/s and degrees."""
     try:
         columns = list(pd.read_csv(path, nrows=0).columns)
     except Exception as exc:
@@ -97,6 +105,10 @@ def _read_training_csv(path):
         "time": ("time", "timestamp"),
         "lat": ("lat", "latitude"),
         "lon": ("lon", "longitude"),
+        "velocity": ("velocity",),
+        "heading": ("heading",),
+        "baroaltitude": ("baroaltitude",),
+        "vertrate": ("vertrate",),
     }
     selected = {}
     for target, options in aliases.items():
@@ -106,97 +118,200 @@ def _read_training_csv(path):
             return None
         selected[source] = target
 
+    for name in ("onground", "lastposupdate"):
+        if name in columns:
+            selected[name] = name
+    identifiers = {
+        source: "string" for source, target in selected.items()
+        if target in ("icao24", "callsign")
+    }
     try:
-        frame = pd.read_csv(path, usecols=list(selected.keys()), low_memory=False)
+        frame = pd.read_csv(path, usecols=list(selected), dtype=identifiers)
     except Exception as exc:
         print(f"Skipping training CSV {path}: could not read data ({exc})")
         return None
 
-    return frame.rename(columns=selected)[["icao24", "callsign", "time", "lat", "lon"]]
+    return frame.rename(columns=selected)
+
+
+def _prepare_training_rows(frame):
+    """Apply the notebook's airborne, freshness and plausibility filters."""
+    frame["icao24"] = frame["icao24"].str.strip().str.upper()
+    frame["callsign"] = frame["callsign"].fillna("").str.strip().str.upper()
+    for col in ("time", *RIDGE_STATE_COLUMNS):
+        numeric = pd.to_numeric(frame[col], errors="coerce")
+        if col == "time" and numeric.isna().any():
+            # Preserve support for older CSVs that use ISO timestamps.
+            parsed = pd.to_datetime(frame.loc[numeric.isna(), col], utc=True, errors="coerce")
+            numeric = numeric.fillna((parsed - pd.Timestamp(0, tz="UTC")).dt.total_seconds())
+        frame[col] = numeric
+
+    valid = (
+        frame["icao24"].fillna("").ne("")
+        & frame["time"].between(1_000_000_000, 4_000_000_000)
+        & frame["lat"].between(-89.9, 89.9)
+        & frame["lon"].between(-180, 180)
+        & frame["velocity"].between(0, MAX_GROUND_SPEED_MPS)
+        & frame["heading"].between(0, 360)
+        & frame["vertrate"].abs().le(MAX_ABS_VERTICAL_RATE_MPS)
+        & frame["baroaltitude"].between(-500, 25_000)
+    )
+    if "onground" in frame:
+        onground = frame["onground"].astype("string").str.strip().str.lower()
+        valid &= ~onground.isin(["true", "1", "t", "yes"])
+    if "lastposupdate" in frame:
+        age = frame["time"] - pd.to_numeric(frame["lastposupdate"], errors="coerce")
+        valid &= age.between(0, MAX_POSITION_AGE_SECONDS)
+        frame["position_age_s"] = age
+    else:
+        frame["position_age_s"] = 0.0
+
+    keys = ["icao24", "callsign", "time"]
+    return frame.loc[valid].sort_values(keys, kind="stable").drop_duplicates(keys, keep="last")
+
+
+def _notebook_fit_rows(frame):
+    """Keep the notebook's train and validation aircraft for its final fit."""
+    aircraft = frame["icao24"].drop_duplicates().to_numpy()
+    if len(aircraft) < 30:
+        # The saved alpha also permits fitting smaller deployment datasets.
+        return frame
+
+    # Match the notebook's test and calibration holdouts.
+    for fraction, seed in ((0.15, 42), (0.10 / 0.85, 43)):
+        split = GroupShuffleSplit(n_splits=1, test_size=fraction, random_state=seed)
+        keep, _ = next(split.split(aircraft, groups=aircraft))
+        aircraft = aircraft[keep]
+
+    # Preserve the notebook's train-then-validation order for scaling and fitting.
+    split = GroupShuffleSplit(n_splits=1, test_size=0.15 / 0.75, random_state=44)
+    train, validation = next(split.split(aircraft, groups=aircraft))
+    return pd.concat((
+        frame.loc[frame["icao24"].isin(aircraft[train])],
+        frame.loc[frame["icao24"].isin(aircraft[validation])],
+    ))
+
+
+def _wrap_degrees(angle):
+    return (angle + 180.0) % 360.0 - 180.0
+
+
+def _local_displacement_m(previous, current):
+    north = EARTH_RADIUS_METERS * np.deg2rad(current["lat"] - previous["lat"])
+    east = (
+        EARTH_RADIUS_METERS * np.cos(np.deg2rad(previous["lat"]))
+        * np.deg2rad(_wrap_degrees(current["lon"] - previous["lon"]))
+    )
+    return north, east
+
+
+def _ridge_features(previous, current, position_age_s):
+    """Build the 22 features in the notebook's order for training and inference."""
+    north, east = _local_displacement_m(previous, current)
+    observed_north, observed_east = north / STEP_SECONDS, east / STEP_SECONDS
+    speed, previous_speed = current["velocity"], previous["velocity"]
+    heading = np.deg2rad(current["heading"])
+    previous_heading = np.deg2rad(previous["heading"])
+    sin_heading, cos_heading = np.sin(heading), np.cos(heading)
+    velocity_north, velocity_east = speed * cos_heading, speed * sin_heading
+    previous_north = previous_speed * np.cos(previous_heading)
+    previous_east = previous_speed * np.sin(previous_heading)
+    vertical_rate, previous_vertical_rate = current["vertrate"], previous["vertrate"]
+
+    return np.column_stack((
+        speed, previous_speed, (speed - previous_speed) / STEP_SECONDS,
+        sin_heading, cos_heading,
+        _wrap_degrees(current["heading"] - previous["heading"]) / STEP_SECONDS,
+        observed_north, observed_east, velocity_north, velocity_east,
+        observed_north - velocity_north, observed_east - velocity_east,
+        (velocity_north - previous_north) / STEP_SECONDS,
+        (velocity_east - previous_east) / STEP_SECONDS,
+        current["baroaltitude"], vertical_rate, previous_vertical_rate,
+        (vertical_rate - previous_vertical_rate) / STEP_SECONDS,
+        (current["baroaltitude"] - previous["baroaltitude"]) / STEP_SECONDS,
+        current["lat"], np.cos(np.deg2rad(current["lat"])), position_age_s,
+    ))
 
 
 def _make_training_xy(frame):
-    """Build position-rate targets using speed and circular heading features.
-
-    Training speed is derived from consecutive positions and converted to knots,
-    matching the unit returned by pyModeS for ADS-B ground speed. The target is
-    latitude/longitude change per second, so inference can scale it to STEP_SECONDS.
-    """
-    frame = frame.sort_values(["icao24", "callsign", "time"]).reset_index(drop=True)
-    grouped = frame.groupby(["icao24", "callsign"], sort=False)
-    derived = frame.assign(
-        prev_lat=grouped["lat"].shift(1),
-        prev_lon=grouped["lon"].shift(1),
-        next_lat=grouped["lat"].shift(-1),
-        next_lon=grouped["lon"].shift(-1),
-        next_time=grouped["time"].shift(-1),
-        dt_prev=grouped["time"].diff(),
+    """Build residual targets and features from contiguous 10-second triplets."""
+    time_values = frame["time"].to_numpy(dtype=float)
+    aircraft = frame["icao24"].to_numpy()
+    callsigns = frame["callsign"].to_numpy()
+    adjacent = (
+        (aircraft[:-1] == aircraft[1:])
+        & (callsigns[:-1] == callsigns[1:])
+        & np.isclose(np.diff(time_values), STEP_SECONDS, rtol=0, atol=1e-6)
     )
-    derived["dt_next"] = derived["next_time"] - derived["time"]
-    derived = derived.dropna(subset=[
-        "lat", "lon", "prev_lat", "prev_lon", "next_lat", "next_lon",
-        "dt_prev", "dt_next",
-    ])
-    derived = derived[(derived["dt_prev"] > 0) & (derived["dt_next"] > 0)]
-
-    if derived.empty:
-        raise ValueError("Training CSVs did not contain consecutive positions with increasing timestamps")
-
-    lat1 = np.radians(derived["prev_lat"].to_numpy(dtype=np.float64))
-    lon1 = np.radians(derived["prev_lon"].to_numpy(dtype=np.float64))
-    lat2 = np.radians(derived["lat"].to_numpy(dtype=np.float64))
-    lon2 = np.radians(derived["lon"].to_numpy(dtype=np.float64))
-    dlat = lat2 - lat1
-    dlon = np.radians(((np.degrees(lon2 - lon1) + 180.0) % 360.0) - 180.0)
-
-    haversine_a = (
-        np.sin(dlat / 2.0) ** 2
-        + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2.0) ** 2
+    center = np.flatnonzero(adjacent[:-1] & adjacent[1:]) + 1
+    states = {col: frame[col].to_numpy(dtype=float) for col in RIDGE_STATE_COLUMNS}
+    previous = {col: values[center - 1] for col, values in states.items()}
+    current = {col: values[center] for col, values in states.items()}
+    following = {col: values[center + 1] for col, values in states.items()}
+    max_distance = MAX_GROUND_SPEED_MPS * STEP_SECONDS
+    north_next, east_next = _local_displacement_m(current, following)
+    valid = (
+        (np.hypot(*_local_displacement_m(previous, current)) <= max_distance)
+        & (np.hypot(north_next, east_next) <= max_distance)
     )
-    central_angle = 2.0 * np.arcsin(np.sqrt(np.clip(haversine_a, 0.0, 1.0)))
-    distance_meters = EARTH_RADIUS_METERS * central_angle
-    speed_knots = (
-        distance_meters / derived["dt_prev"].to_numpy(dtype=np.float64)
-    ) * KNOTS_PER_METER_PER_SECOND
+    if not valid.any():
+        raise ValueError("No plausible 10-second training triplets (t-10, t, t+10) were found")
 
-    # Initial bearing from the previous position to the current one. Encoding
-    # heading as sine/cosine avoids the discontinuity between 359 and 0 degrees.
-    bearing_y = np.sin(dlon) * np.cos(lat2)
-    bearing_x = (
-        np.cos(lat1) * np.sin(lat2)
-        - np.sin(lat1) * np.cos(lat2) * np.cos(dlon)
-    )
-    heading_radians = np.arctan2(bearing_y, bearing_x)
-
-    X = np.column_stack((
-        derived["lat"].to_numpy(dtype=np.float64),
-        derived["lon"].to_numpy(dtype=np.float64),
-        speed_knots,
-        np.sin(heading_radians),
-        np.cos(heading_radians),
-    ))
-
-    next_delta_lon = (
-        (derived["next_lon"].to_numpy(dtype=np.float64)
-         - derived["lon"].to_numpy(dtype=np.float64) + 180.0) % 360.0
-    ) - 180.0
-    next_dt = derived["dt_next"].to_numpy(dtype=np.float64)
+    previous = {col: values[valid] for col, values in previous.items()}
+    current = {col: values[valid] for col, values in current.items()}
+    following = {col: values[valid] for col, values in following.items()}
+    age = frame["position_age_s"].to_numpy(dtype=float)[center[valid]]
+    X = _ridge_features(previous, current, age)
+    heading_rad = np.deg2rad(current["heading"])
+    north_baseline = current["velocity"] * np.cos(heading_rad) * STEP_SECONDS
+    east_baseline = current["velocity"] * np.sin(heading_rad) * STEP_SECONDS
+    altitude_baseline = current["baroaltitude"] + current["vertrate"] * STEP_SECONDS
     y = np.column_stack((
-        (derived["next_lat"].to_numpy(dtype=np.float64)
-         - derived["lat"].to_numpy(dtype=np.float64)) / next_dt,
-        next_delta_lon / next_dt,
+        north_next[valid] - north_baseline,
+        east_next[valid] - east_baseline,
+        following["velocity"] - current["velocity"],
+        following["baroaltitude"] - altitude_baseline,
+        _wrap_degrees(following["heading"] - current["heading"]),
     ))
-
-    finite = np.isfinite(X).all(axis=1) & np.isfinite(y).all(axis=1)
-    X, y = X[finite], y[finite]
-    if len(X) == 0:
-        raise ValueError("No finite speed/heading training samples could be generated")
     return X, y
 
 
+@dataclass(frozen=True)
+class RidgeTrajectoryModel:
+    model: Ridge
+    input_scaler: StandardScaler
+    target_scaler: StandardScaler
+
+    def predict_next(self, previous, current):
+        # A decoded position is timestamped at receipt, so its age at t is zero.
+        features = _ridge_features(previous, current, position_age_s=0.0)
+        scaled = self.model.predict(self.input_scaler.transform(features))
+        dn, de, dv, da, dh = self.target_scaler.inverse_transform(scaled)[0]
+
+        latitude = math.radians(current["lat"])
+        heading = math.radians(current["heading"])
+        distance = current["velocity"] * STEP_SECONDS
+        north = distance * math.cos(heading) + dn
+        east = distance * math.sin(heading) + de
+        altitude = current["baroaltitude"] + current["vertrate"] * STEP_SECONDS + da
+        return {
+            "lat": current["lat"] + math.degrees(north / EARTH_RADIUS_METERS),
+            "lon": _wrap_degrees(
+                current["lon"] + math.degrees(east / (EARTH_RADIUS_METERS * math.cos(latitude)))
+            ),
+            "velocity": float(np.clip(current["velocity"] + dv, 0, MAX_GROUND_SPEED_MPS)),
+            "heading": (current["heading"] + dh) % 360.0,
+            "baroaltitude": altitude,
+            "vertrate": float(np.clip(
+                (altitude - current["baroaltitude"]) / STEP_SECONDS,
+                -MAX_ABS_VERTICAL_RATE_MPS, MAX_ABS_VERTICAL_RATE_MPS,
+            )),
+        }
+
+
 def train_prediction_model():
-    """Load training data and fit the model once, before processing messages."""
-    csv_paths = glob.glob("data/*.csv")
+    """Fit the notebook's scaled residual Ridge once for either decoder mode."""
+    csv_paths = sorted(glob.glob("data/*.csv"))
     if not csv_paths:
         raise FileNotFoundError(
             "No training CSV files found. Put notebook-compatible CSVs in a data/ folder "
@@ -212,60 +327,21 @@ def train_prediction_model():
 
     if not frames:
         raise ValueError(
-            "No training CSV had the required columns: icao24/callsign/time/lat/lon "
-            "(or the supported aliases icao/timestamp/latitude/longitude)."
+            "Ridge needs OpenSky CSVs with time, icao24, callsign, lat, lon, "
+            "velocity, heading, baroaltitude and vertrate."
         )
 
-    training_df = pd.concat(frames, ignore_index=True)
+    training = pd.concat(frames, ignore_index=True)
     del frames
-
-    # Keep only valid records used by the model; unrelated columns in source
-    # CSVs (e.g. trajectory exports) are intentionally not used.
-    raw_time = training_df["time"].copy()
-    numeric_time = pd.to_numeric(raw_time, errors="coerce")
-    if numeric_time.isna().any():
-        parsed_time = pd.to_datetime(raw_time, utc=True, errors="coerce")
-        parsed_seconds = parsed_time.astype("int64").where(parsed_time.notna(), np.nan) / 1e9
-        numeric_time = numeric_time.fillna(parsed_seconds)
-    training_df["time"] = numeric_time
-
-    for col in ("lat", "lon"):
-        training_df[col] = pd.to_numeric(training_df[col], errors="coerce")
-    training_df["icao24"] = training_df["icao24"].astype("string").str.strip()
-    training_df["callsign"] = training_df["callsign"].astype("string").str.strip()
-    training_df = training_df.dropna(subset=["icao24", "callsign", "time", "lat", "lon"])
-    training_df = training_df[
-        (training_df["lat"].between(-90, 90)) &
-        (training_df["lon"].between(-180, 180))
-    ]
-    training_df = training_df.drop_duplicates(
-        subset=["icao24", "callsign", "time", "lat", "lon"]
-    )
-
-    if training_df.empty:
-        raise ValueError("No valid training positions remain after cleaning the CSV files")
-
-    X, y = _make_training_xy(training_df)
-    print(f"Prepared {len(X):,} training transitions; fitting scaler and model...")
-
-    scaler = StandardScaler()
-    scaler.fit(X)
-
-    sample_count = min(MAX_TRAINING_SAMPLES, len(X))
-    sample_indices = np.random.default_rng(42).choice(
-        len(X), size=sample_count, replace=False
-    )
-    model = RandomForestRegressor(
-        n_estimators=100,
-        n_jobs=-1,
-        random_state=42,
-    )
-    model.fit(scaler.transform(X[sample_indices]), y[sample_indices])
-
-    print(f"Prediction model ready (trained on {sample_count:,} sampled transitions).")
-    del training_df, X, y, sample_indices
-    gc.collect()
-    return model, scaler
+    training = _notebook_fit_rows(_prepare_training_rows(training))
+    X, y = _make_training_xy(training)
+    del training
+    input_scaler = StandardScaler(copy=False)
+    target_scaler = StandardScaler(copy=False)
+    model = Ridge(alpha=RIDGE_ALPHA, solver="auto", copy_X=False)
+    model.fit(input_scaler.fit_transform(X), target_scaler.fit_transform(y))
+    print(f"Ridge ready (alpha={RIDGE_ALPHA:g}, {len(X):,} training windows).")
+    return RidgeTrajectoryModel(model, input_scaler, target_scaler)
 
 
 def _is_predicted_point(point):
@@ -299,14 +375,8 @@ def normalize_callsign(value):
 
 
 def build_velocity_index(velocity_rows):
-    """Index valid velocity rows by aircraft/flight and timestamp.
-
-    Duplicate timestamps prefer a real sample over a predicted one. A separate
-    timestamp set is retained so prediction can repair missing predicted velocity
-    rows even when the position forecast already exists.
-    """
+    """Index ground velocity by flight, forecast flag and timestamp."""
     grouped = defaultdict(dict)
-    predicted_timestamps = defaultdict(set)
 
     for row in velocity_rows:
         icao = normalize_icao(row.get("icao") or row.get("icao24"))
@@ -322,27 +392,23 @@ def build_velocity_index(velocity_rows):
         # Airspeed (AS/TAS) and magnetic heading cannot be used directly to
         # project ground position. Prefer ADS-B ground speed and ground track.
         speed_type = str(row.get("speed_type") or "").strip().upper()
-        if speed_type in {"AS", "TAS", "AIRSPEED"}:
+        if speed_type in {"AS", "IAS", "TAS", "AIRSPEED"}:
             continue
 
         timestamp = int(timestamp)
-        key = (icao, callsign)
-        is_predicted = _is_predicted_point(row)
-        if is_predicted:
-            predicted_timestamps[key].add(timestamp)
+        key = (icao, callsign, _is_predicted_point(row))
 
-        normalized = dict(row)
-        normalized.update({
-            "icao": icao,
-            "callsign": callsign,
+        normalized = {
             "timestamp": timestamp,
-            "speed": float(speed),
-            "heading": float(heading) % 360.0,
-            "pred": is_predicted,
-        })
+            "speed": speed,
+            "heading": heading % 360.0,
+            "vertical_rate": _number(row.get("vertical_rate")),
+        }
 
         current = grouped[key].get(timestamp)
-        if current is None or (_is_predicted_point(current) and not is_predicted):
+        if current is None or (
+            current["vertical_rate"] is None and normalized["vertical_rate"] is not None
+        ):
             grouped[key][timestamp] = normalized
 
     index = {}
@@ -351,14 +417,14 @@ def build_velocity_index(velocity_rows):
         timestamps = [record["timestamp"] for record in records]
         index[key] = (timestamps, records)
 
-    return index, predicted_timestamps
+    return index
 
 
-def find_nearest_velocity(velocity_index, icao, callsign, timestamp):
-    """Find the closest velocity sample for a flight within the configured limit."""
-    key = (normalize_icao(icao), normalize_callsign(callsign))
+def find_nearest_velocity(velocity_index, icao, callsign, timestamp, *, pred=False, causal=False):
+    """Find a same-flight velocity, optionally using only reports at or before t."""
+    key = (normalize_icao(icao), normalize_callsign(callsign), pred)
     target_timestamp = _number(timestamp)
-    if not all(key) or target_timestamp is None:
+    if target_timestamp is None:
         return None
 
     bucket = velocity_index.get(key)
@@ -367,60 +433,24 @@ def find_nearest_velocity(velocity_index, icao, callsign, timestamp):
 
     timestamps, records = bucket
     target_timestamp = int(target_timestamp)
-    index = bisect_left(timestamps, target_timestamp)
-    candidate_indices = []
-    if index > 0:
-        candidate_indices.append(index - 1)
-    if index < len(records):
-        candidate_indices.append(index)
-    if not candidate_indices:
+    index = bisect_right(timestamps, target_timestamp)
+    candidates = records[max(0, index - 1):index]
+    if not causal and index < len(records):
+        candidates.append(records[index])
+    if not candidates:
         return None
 
-    best = min(
-        (records[i] for i in candidate_indices),
-        key=lambda row: (
-            abs(row["timestamp"] - target_timestamp),
-            _is_predicted_point(row),
-        ),
-    )
+    best = min(candidates, key=lambda row: abs(row["timestamp"] - target_timestamp))
     if abs(best["timestamp"] - target_timestamp) > MAX_VELOCITY_TIME_DIFF_SECONDS:
         return None
     return best
-
-
-def calculate_speed_heading(lat1, lon1, lat2, lon2, duration_seconds):
-    """Calculate ground speed (knots) and initial track (degrees) between points."""
-    if duration_seconds <= 0:
-        return None, None
-
-    phi1 = math.radians(float(lat1))
-    phi2 = math.radians(float(lat2))
-    delta_phi = phi2 - phi1
-    delta_lon_degrees = ((float(lon2) - float(lon1) + 180.0) % 360.0) - 180.0
-    delta_lambda = math.radians(delta_lon_degrees)
-
-    haversine_a = (
-        math.sin(delta_phi / 2.0) ** 2
-        + math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda / 2.0) ** 2
-    )
-    central_angle = 2.0 * math.asin(math.sqrt(min(1.0, max(0.0, haversine_a))))
-    distance_meters = EARTH_RADIUS_METERS * central_angle
-    speed_knots = distance_meters / duration_seconds * KNOTS_PER_METER_PER_SECOND
-
-    bearing_y = math.sin(delta_lambda) * math.cos(phi2)
-    bearing_x = (
-        math.cos(phi1) * math.sin(phi2)
-        - math.sin(phi1) * math.cos(phi2) * math.cos(delta_lambda)
-    )
-    heading = math.degrees(math.atan2(bearing_y, bearing_x)) % 360.0
-    return speed_knots, heading
 
 
 def attach_velocity_to_points(points, icao, callsign, velocity_index):
     """Add the nearest speed/heading pair to each point, or None when too old."""
     for point in points:
         velocity = find_nearest_velocity(
-            velocity_index, icao, callsign, point.get("timestamp")
+            velocity_index, icao, callsign, point.get("timestamp"), pred=_is_predicted_point(point)
         )
         point["speed"] = velocity["speed"] if velocity else None
         point["heading"] = velocity["heading"] if velocity else None
@@ -486,11 +516,11 @@ def filter_incomplete_local_trajectories(trajectory_rows, stage="CSV export"):
     return dropped_points, removed_empty_trajectories
 
 
-def predict_and_store_trajectories(model, scaler):
+def predict_and_store_trajectories(model):
     """Forecast trajectories and persist matching predicted position/velocity rows."""
     trajectory_rows = fetch_all_table_rows("trajectory")
     velocity_rows = fetch_all_table_rows("velocity_data")
-    velocity_index, predicted_velocity_timestamps = build_velocity_index(velocity_rows)
+    velocity_index = build_velocity_index(velocity_rows)
 
     inserted_positions = 0
     inserted_velocities = 0
@@ -499,7 +529,6 @@ def predict_and_store_trajectories(model, scaler):
     for row in trajectory_rows:
         icao = normalize_icao(row.get("icao") or row.get("icao24"))
         callsign = str(row.get("callsign") or "").strip()
-        key = (icao, normalize_callsign(callsign))
         raw_trajectory = row.get("trajectory")
 
         if not icao or not callsign or raw_trajectory is None:
@@ -540,33 +569,17 @@ def predict_and_store_trajectories(model, scaler):
             key=lambda point: point["timestamp"],
         )
         predicted_points = [point for point in valid_points if _is_predicted_point(point)]
-        attach_velocity_to_points(real_points, icao, callsign, velocity_index)
-
-        last_real = real_points[-1] if real_points else None
-        last_velocity = (
-            find_nearest_velocity(
-                velocity_index, icao, callsign, last_real["timestamp"]
-            ) if last_real else None
-        )
-        predicted_velocity_times = predicted_velocity_timestamps.get(key, set())
-
-        forecast = _make_prediction_points(
-            icao,
-            callsign,
-            real_points,
-            predicted_points,
-            predicted_velocity_times,
-            last_velocity,
-            model,
-            scaler,
-        )
-        if forecast is None:
+        forecast = _make_prediction_points(icao, callsign, real_points, velocity_index, model)
+        velocity_key = (icao, normalize_callsign(callsign), True)
+        _, stored_velocities = velocity_index.get(velocity_key, ([], []))
+        if forecast is None or _forecast_matches(forecast, predicted_points, stored_velocities):
             skipped_count += 1
             continue
 
-        predicted_position_rows, predicted_velocity_rows = forecast
+        predicted_position_rows, predicted_velocity_rows, method = forecast
         try:
-            # Replace stale predictions in both tables as one logical forecast.
+            # Publishing positions last keeps new forecasts paired with their
+            # velocities. A partial write is detected and retried on the next pass.
             supabase.table("position_data").delete().eq("icao", icao).eq(
                 "callsign", callsign
             ).eq("pred", True).execute()
@@ -574,15 +587,15 @@ def predict_and_store_trajectories(model, scaler):
                 "callsign", callsign
             ).eq("pred", True).execute()
 
-            supabase.table("position_data").insert(predicted_position_rows).execute()
             supabase.table("velocity_data").insert(predicted_velocity_rows).execute()
+            supabase.table("position_data").insert(predicted_position_rows).execute()
 
             inserted_positions += len(predicted_position_rows)
             inserted_velocities += len(predicted_velocity_rows)
             print(
                 f"Stored {len(predicted_position_rows)} predicted position(s) and "
                 f"{len(predicted_velocity_rows)} predicted velocity row(s) for "
-                f"{icao}/{callsign} through timestamp "
+                f"{icao}/{callsign} using {method} through timestamp "
                 f"{predicted_position_rows[-1]['timestamp']}."
             )
         except Exception as exc:
@@ -596,11 +609,36 @@ def predict_and_store_trajectories(model, scaler):
     return inserted_positions, inserted_velocities
 
 
+def _forecast_matches(forecast, stored_positions, stored_velocities):
+    """Check values as well as timestamps so older-model forecasts get replaced."""
+    positions, velocities, _ = forecast
+    if len(positions) != len(stored_positions) or len(velocities) != len(stored_velocities):
+        return False
+
+    by_time = {point["timestamp"]: point for point in stored_positions}
+    for point in positions:
+        stored = by_time.get(point["timestamp"])
+        if stored is None or _number(stored.get("altitude")) != point["altitude"]:
+            return False
+        if not (
+            math.isclose(stored["lat"], point["lat"], rel_tol=0, abs_tol=1e-6)
+            and abs(_wrap_degrees(stored["lon"] - point["lon"])) <= 1e-6
+        ):
+            return False
+
+    fields = ("timestamp", "speed", "heading", "vertical_rate")
+    return {
+        tuple(row[field] for field in fields) for row in velocities
+    } == {
+        tuple(row[field] for field in fields) for row in stored_velocities
+    }
+
+
 def enrich_database_trajectories_with_velocity():
     """Persist speed/heading in each trajectory JSON after the SQL rebuild."""
     trajectory_rows = fetch_all_table_rows("trajectory")
     velocity_rows = fetch_all_table_rows("velocity_data")
-    velocity_index, _ = build_velocity_index(velocity_rows)
+    velocity_index = build_velocity_index(velocity_rows)
     updated_count = 0
 
     for row in trajectory_rows:
@@ -634,134 +672,180 @@ def enrich_database_trajectories_with_velocity():
     print(f"Added nearest speed/heading metadata to {updated_count} database trajectory row(s).")
 
 
-def _make_prediction_points(
-    icao,
-    callsign,
-    real_points,
-    predicted_points,
-    predicted_velocity_timestamps,
-    last_velocity,
-    model,
-    scaler,
-):
-    """Return (predicted position rows, predicted velocity rows), or None."""
-    if len(real_points) < 2 or last_velocity is None:
+def _position_at(points, timestamp):
+    """Align irregular ADS-B positions to t-10 without extrapolating history."""
+    for index in range(len(points) - 2, -1, -1):
+        before = points[index]
+        if before["timestamp"] <= timestamp:
+            break
+    else:
         return None
 
-    last = real_points[-1]
-    previous = next(
-        (point for point in reversed(real_points[:-1])
-         if point["timestamp"] < last["timestamp"]),
-        None,
-    )
-    if previous is None:
+    if before["timestamp"] == timestamp:
+        return before
+
+    after = points[index + 1]
+    gap = after["timestamp"] - before["timestamp"]
+    alt_before = _number(before.get("altitude"))
+    alt_after = _number(after.get("altitude"))
+    if gap > MAX_HISTORY_INTERPOLATION_GAP_SECONDS or alt_before is None or alt_after is None:
+        return None
+    if np.hypot(*_local_displacement_m(before, after)) > MAX_GROUND_SPEED_MPS * gap:
         return None
 
-    dt = last["timestamp"] - previous["timestamp"]
-    if dt <= 0:
-        return None
-
-    speed = _number(last_velocity.get("speed"))
-    heading = _number(last_velocity.get("heading"))
-    if speed is None or heading is None or speed < 0:
-        return None
-    heading %= 360.0
-
-    expected_timestamps = {
-        last["timestamp"],
-        *(last["timestamp"] + step * STEP_SECONDS
-          for step in range(1, N_PREDICTED_STEPS + 1)),
-    }
-    existing_pred_position_timestamps = {
-        point["timestamp"] for point in predicted_points
-    }
-    if (
-        expected_timestamps.issubset(existing_pred_position_timestamps)
-        and expected_timestamps.issubset(predicted_velocity_timestamps)
-    ):
-        return None
-
-    cur_lat = last["lat"]
-    cur_lon = last["lon"]
-    heading_radians = math.radians(heading)
-    heading_sin = math.sin(heading_radians)
-    heading_cos = math.cos(heading_radians)
-
-    predicted_position_rows = [{
-        "icao": icao,
-        "callsign": callsign,
-        "lat": last["lat"],
-        "lon": last["lon"],
-        "altitude": last.get("altitude"),
-        "timestamp": last["timestamp"],
-        "pred": True,
-    }]
-    predicted_velocity_rows = [{
-        "icao": icao,
-        "callsign": callsign,
-        "speed": int(round(speed)),
-        "heading": int(round(heading)) % 360,
-        "vertical_rate": (
-            int(round(last_velocity["vertical_rate"]))
-            if last_velocity.get("vertical_rate") is not None else None
+    fraction = (timestamp - before["timestamp"]) / gap
+    return {
+        "lat": before["lat"] + fraction * (after["lat"] - before["lat"]),
+        "lon": _wrap_degrees(
+            before["lon"] + fraction * _wrap_degrees(after["lon"] - before["lon"])
         ),
-        "speed_type": "GS",
-        "timestamp": last["timestamp"],
-        "pred": True,
-    }]
+        "altitude": alt_before + fraction * (alt_after - alt_before),
+    }
 
-    for step in range(1, N_PREDICTED_STEPS + 1):
-        features = np.array([[
-            cur_lat, cur_lon, speed, heading_sin, heading_cos,
-        ]], dtype=np.float64)
-        rate_lat, rate_lon = model.predict(scaler.transform(features))[0]
-        previous_lat, previous_lon = cur_lat, cur_lon
-        cur_lat += float(rate_lat) * STEP_SECONDS
-        cur_lon += float(rate_lon) * STEP_SECONDS
 
-        # Wrap longitude at the antimeridian; reject impossible latitude.
-        cur_lon = ((cur_lon + 180.0) % 360.0) - 180.0
-        if not np.isfinite(cur_lat) or not np.isfinite(cur_lon) or not -90 <= cur_lat <= 90:
-            return None
+def _observed_state(position, velocity):
+    """Convert decoded feet, knots and feet/minute to the notebook's SI units."""
+    if position is None or velocity is None:
+        return None
+    # The existing altitude field carries feet without an altitude-source flag.
+    altitude_ft = _number(position.get("altitude"))
+    lat, lon = position["lat"], position["lon"]
+    if altitude_ft is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
 
-        # Turn the model's predicted displacement into the velocity values stored
-        # for this future point. Those values become the next step's model inputs.
-        predicted_speed, predicted_heading = calculate_speed_heading(
-            previous_lat, previous_lon, cur_lat, cur_lon, STEP_SECONDS
+    vertical_rate_fpm = velocity["vertical_rate"]
+    return {
+        "lat": lat,
+        "lon": lon,
+        "velocity": velocity["speed"] / KNOTS_PER_METER_PER_SECOND,
+        "heading": velocity["heading"],
+        "baroaltitude": altitude_ft * METERS_PER_FOOT,
+        "vertrate": (
+            None if vertical_rate_fpm is None else vertical_rate_fpm * MPS_PER_FOOT_PER_MINUTE
+        ),
+    }
+
+
+def _ridge_state(position, velocity):
+    state = _observed_state(position, velocity)
+    if state is None or state["vertrate"] is None:
+        return None
+    if (
+        abs(state["lat"]) <= 89.9
+        and -500 <= state["baroaltitude"] <= 25_000
+        and 0 <= state["velocity"] <= MAX_GROUND_SPEED_MPS
+        and abs(state["vertrate"]) <= MAX_ABS_VERTICAL_RATE_MPS
+    ):
+        return state
+    return None
+
+
+def _ridge_forecast_states(icao, callsign, real_points, velocity_index, model):
+    """Roll out Ridge when the flight has the notebook's required input states."""
+    if model is None or len(real_points) < 2:
+        return None
+    last = real_points[-1]
+    start = last["timestamp"]
+    previous_time = start - STEP_SECONDS
+    previous = _ridge_state(
+        _position_at(real_points, previous_time),
+        find_nearest_velocity(velocity_index, icao, callsign, previous_time, causal=True),
+    )
+    current = _ridge_state(
+        last,
+        find_nearest_velocity(velocity_index, icao, callsign, start, causal=True),
+    )
+    if previous is None or current is None:
+        return None
+    if np.hypot(*_local_displacement_m(previous, current)) > MAX_GROUND_SPEED_MPS * STEP_SECONDS:
+        return None
+
+    states = [current]
+    try:
+        for _ in range(N_PREDICTED_STEPS):
+            previous, current = current, model.predict_next(previous, current)
+            if not np.isfinite(list(current.values())).all() or abs(current["lat"]) > 89.9:
+                return None
+            states.append(current)
+    except (ValueError, ArithmeticError) as exc:
+        print(f"Ridge prediction failed for {icao}/{callsign}: {exc}")
+        return None
+    return states
+
+
+def _constant_velocity_states(origin):
+    """Project ground speed and track at every step using a spherical Earth."""
+    current = dict(origin)
+    # Hold altitude if there is no reported vertical rate.
+    if current["vertrate"] is None:
+        current["vertrate"] = 0.0
+    states = [current]
+    angular_distance = current["velocity"] * STEP_SECONDS / EARTH_RADIUS_METERS
+    sin_distance, cos_distance = math.sin(angular_distance), math.cos(angular_distance)
+    bearing = math.radians(current["heading"])
+    sin_bearing, cos_bearing = math.sin(bearing), math.cos(bearing)
+
+    for _ in range(N_PREDICTED_STEPS):
+        latitude = math.radians(current["lat"])
+        sin_latitude, cos_latitude = math.sin(latitude), math.cos(latitude)
+        sin_next_latitude = sin_latitude * cos_distance + cos_latitude * sin_distance * cos_bearing
+        next_latitude = math.asin(max(-1.0, min(1.0, sin_next_latitude)))
+        delta_longitude = math.atan2(
+            sin_bearing * sin_distance * cos_latitude,
+            cos_distance - sin_latitude * math.sin(next_latitude),
         )
-        if predicted_speed is None or predicted_heading is None:
+        current = {
+            **current,
+            "lat": math.degrees(next_latitude),
+            "lon": _wrap_degrees(current["lon"] + math.degrees(delta_longitude)),
+            "baroaltitude": current["baroaltitude"] + current["vertrate"] * STEP_SECONDS,
+        }
+        states.append(current)
+    return states
+
+
+def _make_prediction_points(icao, callsign, real_points, velocity_index, model):
+    """Return matching forecast rows and the method used, when inputs are available."""
+    if not real_points:
+        return None
+    last = real_points[-1]
+    start = last["timestamp"]
+
+    states = _ridge_forecast_states(icao, callsign, real_points, velocity_index, model)
+    method = "Ridge"
+    if states is None:
+        # Match velocity to the observed endpoint as we do for exported points.
+        velocity = find_nearest_velocity(velocity_index, icao, callsign, start)
+        origin = _observed_state(last, velocity)
+        if origin is None:
             return None
-        speed = predicted_speed
-        heading = predicted_heading
-        heading_radians = math.radians(heading)
-        heading_sin = math.sin(heading_radians)
-        heading_cos = math.cos(heading_radians)
+        states = _constant_velocity_states(origin)
+        method = "constant velocity"
 
-        timestamp = last["timestamp"] + step * STEP_SECONDS
-        predicted_position_rows.append({
+    positions = []
+    velocities = []
+    for step, state in enumerate(states):
+        # Include the observed endpoint as the start of the predicted polyline.
+        common = {
             "icao": icao,
             "callsign": callsign,
-            "lat": cur_lat,
-            "lon": cur_lon,
-            "altitude": last.get("altitude"),
-            "timestamp": timestamp,
+            "timestamp": start + step * STEP_SECONDS,
             "pred": True,
+        }
+        positions.append({
+            **common,
+            "lat": state["lat"],
+            "lon": state["lon"],
+            "altitude": round(state["baroaltitude"] / METERS_PER_FOOT),
         })
-        predicted_velocity_rows.append({
-            "icao": icao,
-            "callsign": callsign,
-            "speed": int(round(speed)),
-            "heading": int(round(heading)) % 360,
-            "vertical_rate": (
-                int(round(last_velocity["vertical_rate"]))
-                if last_velocity.get("vertical_rate") is not None else None
-            ),
+        velocities.append({
+            **common,
+            "speed": round(state["velocity"] * KNOTS_PER_METER_PER_SECOND),
+            "heading": round(state["heading"]) % 360,
+            "vertical_rate": round(state["vertrate"] / MPS_PER_FOOT_PER_MINUTE),
             "speed_type": "GS",
-            "timestamp": timestamp,
-            "pred": True,
         })
-
-    return predicted_position_rows, predicted_velocity_rows
+    return positions, velocities, method
 
 
 def expire_old_messages():
@@ -1290,15 +1374,14 @@ def build_local_trajectory_rows(positions, velocity_index):
         if lat is None or lon is None or timestamp is None:
             continue
 
-        velocity = find_nearest_velocity(
-            velocity_index, icao, callsign, int(timestamp)
-        )
+        pred = _is_predicted_point(point)
+        velocity = find_nearest_velocity(velocity_index, icao, callsign, int(timestamp), pred=pred)
         grouped[(icao, callsign)].append({
             "lat": lat,
             "lon": lon,
             "altitude": point.get("altitude"),
             "timestamp": int(timestamp),
-            "pred": bool(point.get("pred", False)),
+            "pred": pred,
             "speed": velocity["speed"] if velocity else None,
             "heading": velocity["heading"] if velocity else None,
         })
@@ -1316,11 +1399,9 @@ def build_local_trajectory_rows(positions, velocity_index):
     return trajectory_rows
 
 
-def add_predictions_to_local_trajectories(
-    trajectory_rows, velocity_index, predicted_velocity_timestamps, model, scaler
-):
-    """Append forecast position/velocity values to local trajectory JSON points."""
-    added_trajectories = 0
+def add_predictions_to_local_trajectories(trajectory_rows, velocity_index, model):
+    """Add the shared forecast to the visualizer's trajectory CSV data."""
+    added_trajectories = Counter()
     skipped_trajectories = 0
 
     for row in trajectory_rows:
@@ -1329,50 +1410,31 @@ def add_predictions_to_local_trajectories(
             (point for point in points if not _is_predicted_point(point)),
             key=lambda point: point["timestamp"],
         )
-        existing_predicted = [point for point in points if _is_predicted_point(point)]
         icao = row["icao"]
         callsign = row["callsign"]
-        key = (normalize_icao(icao), normalize_callsign(callsign))
-        last_real = real_points[-1] if real_points else None
-        last_velocity = (
-            find_nearest_velocity(
-                velocity_index, icao, callsign, last_real["timestamp"]
-            ) if last_real else None
-        )
-        forecast = _make_prediction_points(
-            icao,
-            callsign,
-            real_points,
-            existing_predicted,
-            predicted_velocity_timestamps.get(key, set()),
-            last_velocity,
-            model,
-            scaler,
-        )
+        forecast = _make_prediction_points(icao, callsign, real_points, velocity_index, model)
         if forecast is None:
             skipped_trajectories += 1
             continue
 
-        predicted_positions, predicted_velocities = forecast
-        velocity_by_timestamp = {
-            row["timestamp"]: row for row in predicted_velocities
-        }
-        for point in predicted_positions:
-            velocity = velocity_by_timestamp.get(point["timestamp"])
+        predicted_positions, predicted_velocities, method = forecast
+        points[:] = real_points
+        for point, velocity in zip(predicted_positions, predicted_velocities):
             points.append({
                 "lat": point["lat"],
                 "lon": point["lon"],
-                "altitude": point.get("altitude"),
+                "altitude": point["altitude"],
                 "timestamp": point["timestamp"],
                 "pred": True,
-                "speed": velocity["speed"] if velocity else None,
-                "heading": velocity["heading"] if velocity else None,
+                "speed": velocity["speed"],
+                "heading": velocity["heading"],
             })
-        added_trajectories += 1
+        added_trajectories[method] += 1
 
     print(
-        f"Local prediction pass finished: added predictions to {added_trajectories} "
-        f"trajectory/trajectories; skipped {skipped_trajectories}."
+        f"Local prediction pass added {added_trajectories['Ridge']} Ridge and "
+        f"{added_trajectories['constant velocity']} constant-velocity forecast(s). "
+        f"Skipped {skipped_trajectories} trajectories without usable forecast inputs."
     )
 
 
@@ -1443,7 +1505,7 @@ def run_backup_mode(input_path=DEFAULT_BACKUP_INPUT, output_path=DEFAULT_BACKUP_
         [point["timestamp"] for point in client.local_positions],
     )
 
-    velocity_index, predicted_velocity_timestamps = build_velocity_index(client.local_velocities)
+    velocity_index = build_velocity_index(client.local_velocities)
     trajectories = build_local_trajectory_rows(client.local_positions, velocity_index)
 
     # Match the SQL chores behavior before forecasting: incomplete real points
@@ -1453,17 +1515,14 @@ def run_backup_mode(input_path=DEFAULT_BACKUP_INPUT, output_path=DEFAULT_BACKUP_
         if not trajectories:
             print("No complete trajectories were decoded; writing an empty CSV with the required header.")
 
-    # Predictions are local as well. The decoder and output still work if training
-    # data is not available; in that case the CSV contains only real points.
+    # Both modes can forecast from decoded ground velocity if training is unavailable.
+    prediction_model = None
     try:
-        prediction_model, prediction_scaler = train_prediction_model()
-        add_predictions_to_local_trajectories(
-            trajectories, velocity_index, predicted_velocity_timestamps,
-            prediction_model, prediction_scaler,
-        )
+        prediction_model = train_prediction_model()
     except Exception as exc:
-        print(f"WARNING: trajectory prediction is disabled for this run: {exc}")
+        print(f"Ridge unavailable ({exc}). Using constant-velocity forecasts.")
 
+    add_predictions_to_local_trajectories(trajectories, velocity_index, prediction_model)
     write_local_trajectories_csv(trajectories, output_path)
 
 
@@ -1478,14 +1537,12 @@ def run_database_mode():
         raise RuntimeError("SUPABASE_URL and SUPABASE_KEY must be set in the environment or .env file")
     supabase = create_client(url, key)
 
-    # Load and train once, outside the while loop. If the training CSVs are absent,
-    # ADS-B decoding continues, but trajectory prediction is disabled until fixed.
+    # Load and train once outside the loop, then fall back to ground velocity as needed.
     prediction_model = None
-    prediction_scaler = None
     try:
-        prediction_model, prediction_scaler = train_prediction_model()
+        prediction_model = train_prediction_model()
     except Exception as exc:
-        print(f"WARNING: trajectory prediction is disabled: {exc}")
+        print(f"Ridge unavailable ({exc}). Using constant-velocity forecasts.")
 
     client = ADSBClient()
     last_db_chore_timestamp = 0
@@ -1501,10 +1558,7 @@ def run_database_mode():
 
                 # 2. Predict beyond each trajectory's latest real position and
                 # persist those points with pred=True.
-                if prediction_model is not None and prediction_scaler is not None:
-                    predict_and_store_trajectories(prediction_model, prediction_scaler)
-                else:
-                    print("Skipping trajectory prediction because the model is unavailable.")
+                predict_and_store_trajectories(prediction_model)
 
             except Exception as exc:
                 print(f"Error during trajectory prediction cycle: {exc}")
