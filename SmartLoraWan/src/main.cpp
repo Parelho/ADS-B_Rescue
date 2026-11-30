@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <mutex>
 #include <sstream>
+#include <unordered_set>
 
 // util pinagem cm3   https://elinux.org/RPi_BCM2835_GPIOs
 
@@ -374,7 +375,7 @@ void initializeLoRa(int serial_port)
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     sendATCommand("AT+CLASS=A", serial_port); // Classe A
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    sendATCommand("AT+DR=5", serial_port);
+    sendATCommand("AT+DR=3", serial_port);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));    
     sendATCommand("AT+DEUI=?", serial_port);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -503,6 +504,81 @@ int main()
 
     return 0;
 }
+
+void envia_payload_ads_b( void ) // essa rotina é chamada a varias vezes dentro da thread_lora
+{
+    #define QTD_N_MSG_ADSB 5 
+
+    sprintf(command_at,"AT+SEND=250:[");
+    static unsigned int contador_adsb_lora = 0;
+    if (!adsb_lora_messages.empty())
+    {
+        // Remove duplicates from adsb_lora_messages, keeping the first occurrence of each message and preserving the original order.
+        std::lock_guard<std::mutex> lock(ADSB_messages_mutex);
+
+        std::unordered_set<std::string> seen;
+        std::vector<std::string> unique_messages;
+        unique_messages.reserve(adsb_lora_messages.size());
+
+        for (const std::string &msg : adsb_lora_messages)
+        {
+            if (seen.insert(msg).second) // true only the first time msg is seen
+            {
+                unique_messages.push_back(msg);
+            }
+            else
+            {
+                std::cout << "Deleted duplicate ADS-B: " << msg << std::endl;
+            }
+        }
+        adsb_lora_messages = std::move(unique_messages);
+
+        can_id_tx = 0x000600C8; //vai adicionar11
+        while (!adsb_lora_messages.empty() && contador_adsb_lora < QTD_N_MSG_ADSB)
+        {
+            contador_adsb_lora++;    
+
+            // std::cout << "lista adsb: ";
+            // for (const std::string message : adsb_lora_messages)
+            // {
+            //     printf("{%s} ", message.c_str());
+            // }
+            // std::cout << std::endl;
+
+            can_id_tx++;
+
+            std::string response_ADSB_vector = adsb_lora_messages.front();
+            adsb_lora_messages.erase(adsb_lora_messages.begin());
+            // Repetir as duas linhas acima para obter o próximo ADS-B da lista
+            // envia lora ADSB       
+
+            response_ADSB_high = response_ADSB_vector.substr(0, 14);  // std::cout <<response_ADSB_high << std::endl;
+            response_ADSB_low  = response_ADSB_vector.substr(14, 27); // std::cout <<response_ADSB_low << std::endl;
+            sprintf(command_at,"%s\"%X:%s\"",command_at, can_id_tx, response_ADSB_high.c_str());
+
+            can_id_tx++; //
+            sprintf(command_at,"%s,\"%X:%s\"",command_at, can_id_tx, response_ADSB_low.c_str());
+
+
+            if (!adsb_lora_messages.empty() && contador_adsb_lora < QTD_N_MSG_ADSB)
+            {
+                sprintf(command_at,"%s,",command_at); 
+            }
+            else
+            {
+                sprintf(command_at,"%s]",command_at);
+            }
+        }
+        sendATCommand(command_at , serial_port);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        sendATCommand("AT+RECVB=?", serial_port);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+    }
+    contador_adsb_lora = 0; 
+}
+
+
+
 
 void can_thread(int id) 
 {
@@ -637,10 +713,10 @@ void lora_thread(int id)
             }
         }
 
-        { // mutex
+        {           
+            // mutex
             char buffer_can[3];
             std::string data_can = "";
-
             for (int i = 0; i < 8; i++) 
             {
                 snprintf(buffer_can, sizeof(buffer_can), "%02X", data_tx[i]);
@@ -649,48 +725,23 @@ void lora_thread(int id)
             // std::cout << "TC CAN: " << data_can << std::endl;
             std::lock_guard<std::mutex> lock(can_messages_mutex);
             can_messages.push_back({to_hex(frames[i].can_id), data_can, timestamp_can});
-            // tc can 0xf800
-            sprintf(command_at,"AT+SEND=250:[\"%X:%02X%02X%02X%02X%02X%02X%02X%02X\"", can_id_tx, data_tx[0], data_tx[1], data_tx[2], data_tx[3], data_tx[4], data_tx[5], data_tx[6], data_tx[7]);
+        }   
 
-            sprintf(command_at,"%s]",command_at);
-            sendATCommand(command_at , serial_port);
-            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-            sendATCommand("AT+RECVB=?", serial_port);
-            std::this_thread::sleep_for(std::chrono::milliseconds(3000));
-        }
+        // function envia payload ADS-B
+        envia_payload_ads_b();
 
-        if (!adsb_lora_messages.empty())
-        {
-            std::lock_guard<std::mutex> lock(ADSB_messages_mutex);
+        // tc can 0xf800
+        sprintf(command_at,"AT+SEND=250:[\"%X:%02X%02X%02X%02X%02X%02X%02X%02X\"", can_id_tx, data_tx[0], data_tx[1], data_tx[2], data_tx[3], data_tx[4], data_tx[5], data_tx[6], data_tx[7]);
 
-            // std::cout << "lista adsb: ";
-            // for (const std::string message : adsb_lora_messages)
-            // {
-            //     printf("{%s} ", message.c_str());
-            // }
-            // std::cout << std::endl;
+        sprintf(command_at,"%s]",command_at);
+        sendATCommand(command_at , serial_port);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        sendATCommand("AT+RECVB=?", serial_port);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+        
 
-            std::string response_ADSB_vector = adsb_lora_messages.front();
-            adsb_lora_messages.erase(adsb_lora_messages.begin());
-            // Repetir as duas linhas acima para obter o próximo ADS-B da lista
-
-            // envia lora ADSB
-            can_id_tx = 0x000600C9;
-            response_ADSB_high = response_ADSB_vector.substr(0, 14);
-            // std::cout <<response_ADSB_high << std::endl;
-            response_ADSB_low  = response_ADSB_vector.substr(14, 27);
-            // std::cout <<response_ADSB_low << std::endl;
-
-            sprintf(command_at,"AT+SEND=250:[\"%X:%s\"", can_id_tx, response_ADSB_high.c_str());
-            can_id_tx = 0x000600CA; //
-            sprintf(command_at,"%s,\"%X:%s\"",command_at, can_id_tx, response_ADSB_low.c_str());
-
-            sprintf(command_at,"%s]",command_at);
-            sendATCommand(command_at , serial_port);
-            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-            sendATCommand("AT+RECVB=?", serial_port);
-            std::this_thread::sleep_for(std::chrono::milliseconds(3000));
-        }
+        // function envia payload ADS-B
+        envia_payload_ads_b();
 
         ciclos++;
     }
@@ -758,13 +809,14 @@ void ADSB_thread(int id)
             // if (history_dirty) resave_and_send_data();
 
             response_ADSB = response;
-            std::cout << "Received ADSB: " << response_ADSB << std::endl;
-            serialPuts(serial_port_ADSB, "Mauasat Receiving ADSB : ");
-            write(serial_port_ADSB, response.c_str(), response.length());
-            response = "";
 
+            if (response_ADSB.length() == 28)
             { // escopo mutex
-                std::lock_guard<std::mutex> lock(ADSB_messages_mutex);
+                std::cout << "Received ADSB: " << response_ADSB << std::endl;
+                serialPuts(serial_port_ADSB, "Mauasat Receiving ADSB : ");
+                write(serial_port_ADSB, response.c_str(), response.length());
+ 
+                 std::lock_guard<std::mutex> lock(ADSB_messages_mutex);
 
                 int64_t timestamp_adsb = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::system_clock::now().time_since_epoch()
@@ -773,6 +825,8 @@ void ADSB_thread(int id)
                 adsb_messages.push_back({response_ADSB, timestamp_adsb});
                 adsb_lora_messages.push_back(response_ADSB);
             }
+            response = "";
+
         } 
 
     }

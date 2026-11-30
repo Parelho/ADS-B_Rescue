@@ -20,8 +20,7 @@ export function useAirports() {
   return { airports, error };
 }
 
-
-export function usePlanes(startDate = "", endDate = "") {
+export function usePlanes(startDate = "", endDate = "", useBackup = false) {
   const [planes, setPlanes] = useState<Plane[]>([]);
   const [loading, setLoading] = useState(true);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
@@ -33,13 +32,14 @@ export function usePlanes(startDate = "", endDate = "") {
         await loadPlanes(
           startDate || undefined,
           endDate || undefined,
+          useBackup,
         ),
       );
       setLastUpdatedAt(new Date());
     } finally {
       setLoading(false);
     }
-  }, [startDate, endDate]);
+  }, [startDate, endDate, useBackup]);
 
   useEffect(() => {
     void refresh();

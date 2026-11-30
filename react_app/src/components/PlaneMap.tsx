@@ -10,10 +10,11 @@ import {
   useMap,
   useMapEvents,
 } from "react-leaflet";
-import type { Airport, MapLayerVisibility, Plane, Selection } from "../types";
+import type { LatLon, RoutePoint, Airport, MapLayerVisibility, Plane, Selection } from "../types";
 import { findNearbyAirport } from "../lib/airports";
 import { airportIcon, planeIcon } from "./icons";
 import { getPlaneKey } from "../lib/planes";
+import { calculateGlideEstimate, GLIDE_RATIO } from "../lib/glide";
 
 export interface FocusRequest {
   lat: number;
@@ -94,9 +95,14 @@ interface Props {
   selection: Selection | null;
   focus: FocusRequest | null;
   layerVisibility: MapLayerVisibility;
+  selectedPointIndex: number;
   onSelectPlane: (plane: Plane) => void;
   onSelectAirport: (airport: Airport) => void;
   onClearSelection: () => void;
+}
+
+function toLatLon(points: RoutePoint[]): LatLon[] {
+  return points.map((point) => [point.lat, point.lon]);
 }
 
 export default function PlaneMap({
@@ -105,6 +111,7 @@ export default function PlaneMap({
   selection,
   focus,
   layerVisibility,
+  selectedPointIndex,
   onSelectPlane,
   onSelectAirport,
   onClearSelection,
@@ -118,7 +125,7 @@ export default function PlaneMap({
   const originAirports = useMemo(() => {
     const seen = new Map<string, Airport>();
     for (const p of plottable) {
-      const [lat, lon] = p.routePoints[0];
+      const { lat, lon } = p.routePoints[0];
       const a = findNearbyAirport(airports, lat, lon);
       if (a) seen.set(a.id, a);
     }
@@ -126,6 +133,14 @@ export default function PlaneMap({
   }, [plottable, airports]);
 
   const selectedPlane = selection?.kind === "plane" ? selection.plane : null;
+  const selectedPoint = selectedPlane?.routePoints[
+    Math.min(Math.max(selectedPointIndex, 0), selectedPlane.routePoints.length - 1)
+  ];
+  // Recompute the reach envelope whenever the slider moves to a new point.
+  const glide = useMemo(
+    () => selectedPoint ? calculateGlideEstimate(selectedPoint) : null,
+    [selectedPoint],
+  );
 
   return (
     <MapContainer
@@ -150,15 +165,28 @@ export default function PlaneMap({
       <Pane name="planeMarkers" style={{ zIndex: 620 }}>
         {layerVisibility.planes &&
           plottable.map((p) => {
-            const last = p.routePoints[p.routePoints.length - 1];
+            const isSelected =
+              selectedPlane !== null &&
+              getPlaneKey(selectedPlane) === getPlaneKey(p);
+
+            // Other aircraft always show their latest position.
+            // The selected aircraft uses the slider position.
+            const pointIndex = isSelected
+              ? Math.min(
+                  Math.max(selectedPointIndex, 0),
+                  p.routePoints.length - 1,
+                )
+              : p.routePoints.length - 1;
+
+            const currentPoint = p.routePoints[pointIndex];
+
             return (
               <Marker
                 key={`plane-${getPlaneKey(p)}`}
-                position={last}
+                position={[currentPoint.lat, currentPoint.lon]}
                 icon={planeIcon(
-                  p.heading,
-                  selectedPlane !== null &&
-                    getPlaneKey(selectedPlane) !== getPlaneKey(p),
+                  currentPoint.heading,
+                  selectedPlane !== null && !isSelected,
                 )}
                 eventHandlers={{ click: () => onSelectPlane(p) }}
               >
@@ -182,7 +210,7 @@ export default function PlaneMap({
               <Fragment key={`route-${getPlaneKey(p)}`}>
                 {layerVisibility.traveledRoute && (
                   <Polyline
-                    positions={p.routePoints}
+                    positions={toLatLon(p.routePoints)}
                     interactive={false}
                     pathOptions={{
                       color: "blue",
@@ -193,7 +221,7 @@ export default function PlaneMap({
                 )}
                 {layerVisibility.predictedRoute && p.predPoints.length > 0 && (
                   <Polyline
-                    positions={p.predPoints}
+                    positions={toLatLon(p.predPoints)}
                     interactive={false}
                     pathOptions={{
                       color: "#6b7280",
@@ -213,14 +241,14 @@ export default function PlaneMap({
         <>
           {layerVisibility.traveledRoute && (
             <Polyline
-              positions={selectedPlane.routePoints}
+              positions={toLatLon(selectedPlane.routePoints)}
               pathOptions={{ color: "blue", weight: 5, opacity: 0.8 }}
             />
           )}
           {layerVisibility.predictedRoute &&
             selectedPlane.predPoints.length > 0 && (
               <Polyline
-                positions={selectedPlane.predPoints}
+                positions={toLatLon(selectedPlane.predPoints)}
                 pathOptions={{
                   color: "#6b7280",
                   weight: 3,
@@ -229,16 +257,24 @@ export default function PlaneMap({
                 }}
               />
             )}
-          {layerVisibility.searchAreas && selectedPlane.searchArea && (
+          {layerVisibility.searchAreas && glide && (
+            // Ideal 15:1 glide reach, assuming sea-level terrain and no wind.
             <Polygon
-              positions={selectedPlane.searchArea}
+              positions={glide.circle}
               pathOptions={{
-                color: "#3b82f6",
-                fillColor: "#3b82f6",
-                fillOpacity: 0.15,
+                color: "#2563eb",
+                fillColor: "#60a5fa",
+                fillOpacity: 0.12,
                 weight: 2,
+                dashArray: "8 5",
               }}
-            />
+            >
+              <Tooltip sticky>
+                Alcance ideal de planeio ({GLIDE_RATIO}:1): {glide.airRangeKm.toFixed(1)} km
+                <br />
+                Área aproximada: {glide.circularAreaKm2.toFixed(0)} km²
+              </Tooltip>
+            </Polygon>
           )}
         </>
       )}
