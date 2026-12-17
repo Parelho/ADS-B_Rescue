@@ -2,6 +2,8 @@
 
 An aircraft trajectory prediction and Search and Rescue (SAR) support system based on Automatic Dependent Surveillance–Broadcast (ADS-B) data. The software processes aircraft position reports, reconstructs flight trajectories, predicts future aircraft positions using machine learning, and estimates potential search areas in the event of communication loss.
 
+![Search and Rescue area](assets/S&R.jpeg)
+
 ## Project Overview
 
 This project was developed as part of the aerospace engineering activities of the **SpaceM team at Instituto Mauá de Tecnologia**, focusing on aircraft surveillance through nanosatellite-based ADS-B data reception.
